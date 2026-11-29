@@ -1,20 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Settings category icon (outline style, tinted by the layout). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
     <path
-        android:pathData="M3.5,17.5L8,6.5l4.5,11M5.2,13.5h5.6"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeWidth="1.8"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round" />
-    <path
-        android:pathData="M14.5,15.5l2.5,2.5l4.5,-5"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeWidth="1.8"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round" />
+        android:fillColor="#FFFFFF"
+        android:pathData="M14.1,19.2l4.95-4.95q0.28-0.28 0.7-0.28q0.43,0 0.7,0.28t0.27,0.7q0,0.43-0.27,0.7l-4.93,4.92q-0.3,0.3-0.67,0.45q-0.38,0.15-0.75,0.15t-0.75-0.15q-0.38-0.15-0.68-0.45l-2.13-2.13q-0.28-0.27-0.28-0.7t0.28-0.7q0.28-0.28 0.7-0.28t0.7,0.28L14.1,19.2ZM6.35,12.7L5.43,15.33q-0.13,0.3-0.38,0.49T4.48,16q-0.55,0-0.85-0.45T3.53,14.6L7.58,3.72Q7.7,3.4 7.99,3.2T8.63,3h0.8q0.35,0 0.64,0.2t0.41,0.52l4.05,10.85q0.2,0.53-0.11,0.97T13.53,16q-0.35,0-0.63-0.2t-0.4-0.52L11.6,12.7H6.35Zm0.7-1.9h3.9L9.05,5.4H8.95l-1.9,5.4Z" />
 </vector>

@@ -716,7 +716,12 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
                 emoji.visibility = if (active) View.GONE else View.VISIBLE
                 kb.slideDeleteEnabled = !active
             }
+            // Leaving search hides the results bar → restore the fixed strip slot.
+            syncStripSlotHeight()
         }
+        // While a query matches, the results bar appears under the search box — the strip
+        // slot must expand so it renders above the keyboard instead of clipping into it.
+        emoji.onResultsBarVisibilityChanged = { syncStripSlotHeight() }
         clipPanel = ClipboardPanel(
             this, clips,
             onPaste = { clip ->
@@ -792,6 +797,10 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
         stripSlot = FrameLayout(this).apply {
             clipChildren = false
             clipToPadding = false
+            // Floor for the dynamic expansion in [syncStripSlotHeight]: FrameLayout honors
+            // suggestedMinimumHeight in WRAP mode, so the slot can never shrink below the
+            // strip's 52dp baseline even when every header child measures shorter.
+            minimumHeight = dp(52f).toInt()
             addView(strip, FrameLayout.LayoutParams(MATCH, MATCH))
             // Emoji header: the search box (plus its live results bar) sits in the
             // place of the suggestion strip whenever the emoji panel is open.
@@ -1224,6 +1233,8 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
         }
         if (p == Panel.CLIP) clipPanel.refresh()
         toolbarC.refreshStrip()
+        // Emoji panel open/close also swaps the header in the strip slot; recompute its height.
+        syncStripSlotHeight()
     }
 
     // ------------------------------------------------------------------ GIFs (online)
@@ -1280,6 +1291,28 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
 
     internal fun syncStripVisibility() {
         strip.visibility = if (stripVisibleAllowed()) View.VISIBLE else View.GONE
+    }
+
+    /**
+     * The strip slot is fixed at 52dp so header swaps never jitter the window height. Two
+     * surfaces legitimately need more room than the strip: the translator bar (title + input
+     * + result rows stacked) and the emoji header while search results are showing. Capping
+     * them at 52dp clipped their lower rows into the content area (they drew over the
+     * keyboard via clipChildren=false — the "overlapped glitch"). While one of them is on
+     * screen, hand the slot WRAP height so it takes real space above the keyboard again
+     * (the pre-refactor behavior); [FrameLayout] honors [minimumHeight], so the slot never
+     * shrinks below the 52dp baseline.
+     */
+    internal fun syncStripSlotHeight() {
+        if (!this::stripSlot.isInitialized) return
+        val lp = stripSlot.layoutParams as? LinearLayout.LayoutParams ?: return
+        val tall = (translatorActive && translateBar?.visibility == View.VISIBLE) ||
+            (panel == Panel.EMOJI && emoji.header.visibility == View.VISIBLE && emoji.resultsBarShowing())
+        val want = if (tall) ViewGroup.LayoutParams.WRAP_CONTENT else dp(52f).toInt()
+        if (lp.height != want) {
+            lp.height = want
+            stripSlot.layoutParams = lp
+        }
     }
 
     private fun sendGif(item: GifItem, query: String) {
@@ -1347,6 +1380,9 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
             // Blinking cursor right away; long-press → Paste works without any tap first.
             focusInput()
         }
+        // The translator bar stacks title + input + result rows (~3× the strip height);
+        // expand the slot so it renders above the keyboard instead of clipping into it.
+        syncStripSlotHeight()
     }
 
     private fun closeTranslator() {
@@ -1356,6 +1392,7 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
         translatorResult = null
         translateBar?.visibility = View.GONE
         syncStripVisibility()
+        syncStripSlotHeight()
     }
 
     /** Language chip: cycles through the supported target languages and remembers the choice. */

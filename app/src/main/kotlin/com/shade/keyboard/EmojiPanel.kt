@@ -94,8 +94,18 @@ class EmojiPanel(
      */
     var onSearchModeChanged: ((Boolean) -> Unit)? = null
 
+    /**
+     * Fired whenever the results bar flips visibility (a query started or stopped matching).
+     * ShadeService uses it to expand/shrink the strip slot — see syncStripSlotHeight — so the
+     * results row takes real space above the keyboard instead of drawing over it.
+     */
+    var onResultsBarVisibilityChanged: ((Boolean) -> Unit)? = null
+
     /** True while the user is typing an emoji search (keyboard visible below the header). */
     val isSearching: Boolean get() = searchMode
+
+    /** True while the live results bar under the search box is on screen. */
+    fun resultsBarShowing(): Boolean = resultsBar.visibility == VISIBLE
 
     // ── Body ──────────────────────────────────────────────────────────────
 
@@ -433,7 +443,7 @@ class EmojiPanel(
         searchClear.visibility = GONE
         searchResults = emptyList()
         rebuildResultsRow()
-        resultsBar.visibility = GONE
+        hideResultsBar()
         onSearchModeChanged?.invoke(false)
     }
 
@@ -448,7 +458,15 @@ class EmojiPanel(
         searchClear.visibility = GONE
         searchResults = emptyList()
         rebuildResultsRow()
-        resultsBar.visibility = GONE
+        hideResultsBar()
+    }
+
+    /** Hides the results bar, reporting the flip so the service can restore the fixed strip slot. */
+    private fun hideResultsBar() {
+        if (resultsBar.visibility != GONE) {
+            resultsBar.visibility = GONE
+            onResultsBarVisibilityChanged?.invoke(false)
+        }
     }
 
     /** Routes keyboard input into the query (called by ShadeService while searching). */
@@ -477,8 +495,14 @@ class EmojiPanel(
         }
         searchResults = results
         rebuildResultsRow()
-        // The results bar opens up only for showing emoji results.
-        resultsBar.visibility = if (searchMode && results.isNotEmpty()) VISIBLE else GONE
+        // The results bar opens up only for showing emoji results. The visibility flip is
+        // reported so the service can give the bar real space above the keyboard
+        // (ShadeService.syncStripSlotHeight) instead of letting it clip into the strip slot.
+        val showResults = searchMode && results.isNotEmpty()
+        if ((resultsBar.visibility == VISIBLE) != showResults) {
+            resultsBar.visibility = if (showResults) VISIBLE else GONE
+            onResultsBarVisibilityChanged?.invoke(showResults)
+        }
     }
 
     // ── Results bar ───────────────────────────────────────────────────────
