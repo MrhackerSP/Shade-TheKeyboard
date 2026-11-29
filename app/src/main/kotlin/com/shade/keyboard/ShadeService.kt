@@ -128,7 +128,7 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
         "clip" to "📋", "gif" to "GIF", "translate" to "Translate", "numpad" to "123",
         "left" to "◀", "right" to "▶", "up" to "▲", "down" to "▼",
         "selectall" to "All", "copy" to "Copy", "cut" to "Cut", "paste" to "Paste",
-        "undo" to "Undo", "proof" to "Proof", "incognito" to "🕶", "onehand" to "One-hand",
+        "undo" to "Undo", "incognito" to "🕶", "onehand" to "One-hand",
         "resize" to "Resize", "voice" to "🎤", "settings" to "⚙"
     )
     internal val toolIcons = mapOf(
@@ -137,7 +137,7 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
         "right" to R.drawable.ic_tb_right, "up" to R.drawable.ic_tb_up, "down" to R.drawable.ic_tb_down,
         "selectall" to R.drawable.ic_tb_selectall,
         "copy" to R.drawable.ic_tb_copy, "cut" to R.drawable.ic_tb_cut,
-        "paste" to R.drawable.ic_tb_paste, "undo" to R.drawable.ic_tb_undo, "proof" to R.drawable.ic_tb_proof,
+        "paste" to R.drawable.ic_tb_paste, "undo" to R.drawable.ic_tb_undo,
         "incognito" to R.drawable.ic_tb_incognito, "onehand" to R.drawable.ic_tb_onehand,
         "resize" to R.drawable.ic_tb_resize, "voice" to R.drawable.ic_tb_mic, "settings" to R.drawable.ic_tb_settings
     )
@@ -935,11 +935,6 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
         closeGif()
         closeTranslator()
         hideRemoveSuggestionDialog()
-        // A proofread in flight belongs to the previous field: its snapshot edit
-        // must never land in the new one.
-        proofJob?.cancel()
-        proofJob = null
-        proofInFlight = false
         info = editorInfo
         fieldNoPersonalizedLearning =
             (editorInfo.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
@@ -1053,9 +1048,6 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
         closeTranslator()
         toolbarC.clearAutofillChips()
         stopVoice() // a late result must not land in the next field
-        proofJob?.cancel()
-        proofJob = null
-        proofInFlight = false
         suggestJob?.cancel()
         suggestDebounceJob?.cancel()
         correctionJob?.cancel()
@@ -1415,7 +1407,16 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
                     }
                 }
             }
-            Codes.SHIFT, Codes.SYMBOLS, Codes.SYMBOLS2, Codes.LETTERS -> { /* mode keys work normally */ }
+            // Mode keys keep working while translating: switch the layout exactly
+            // like the normal handler does and stay in translate mode.
+            Codes.SHIFT -> onShift()
+            Codes.SYMBOLS -> { endWord(); setMode(Mode.SYM1) }
+            Codes.SYMBOLS2 -> setMode(Mode.SYM2)
+            Codes.LETTERS -> {
+                endWord()
+                setMode(Mode.LETTERS)
+                updateShiftFromCaps()
+            }
             else -> text?.let { translateBar?.appendInput(it) }
         }
     }
@@ -1457,7 +1458,6 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
             "cut" -> ic?.performContextMenuAction(android.R.id.cut)
             "paste" -> { endWord(); ic?.performContextMenuAction(android.R.id.paste) }
             "undo" -> ic?.performContextMenuAction(android.R.id.undo)
-            "proof" -> runProofread()
             "incognito" -> {
                 incognito = if (incognito) false else true
                 prefs.edit().putBoolean("incognito", incognito).apply()
@@ -1472,124 +1472,6 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
         }
         updateShiftFromCaps()
         suggestPipeline.updateSuggestions()
-    }
-
-    // ------------------------------------------------------------------ proofread ("Proof" tool)
-
-    /**
-     * Toolbar "Proof" action: conservative proofreading of finished text.
-     *
-     * Selected text takes priority; otherwise the span around the cursor is
-     * used (up to [PROOFREAD_BEFORE] chars before + [PROOFREAD_AFTER] after —
-     * a whole draft of a typical message field). Fixes come from the same
-     * machinery as the suggestion pipeline: bare contractions via
-     * MultiWordCorrector, ambiguity-guarded dictionary corrections, then a
-     * time-boxed neural spell fallback — plus punctuation and casing hygiene.
-     * Nothing is stored, learned or transmitted. The edit lands in one batch
-     * edit, so the app's Undo tool reverses it wholesale.
-     */
-    internal val proofreader: Proofreader by lazy {
-        Proofreader(
-            isKnown = { w -> dict.contains(w) },
-            resolve = { w ->
-                val known = dict.contains(w)
-                com.shade.keyboard.engine.MultiWordCorrector.correct(w, isDictionaryWord = known)
-                    ?: if (known) null else dict.correction(w, isEnglishLocale())
-            },
-            neuralResolve = { w -> neuralSpell?.correct(w) ?: emptyList() }
-        )
-    }
-    // One proofread at a time: a double tap would otherwise re-delete the
-    // already-replaced span, and NeuralSpellChecker is single-threaded.
-    private var proofInFlight = false
-    private var proofJob: Job? = null
-    /** proofread() caps its input internally; replacing a longer selection with a
-     *  truncated proof would silently delete the tail the model never saw. */
-    private val proofMaxSelection = 5000
-
-    private fun runProofread() {
-        if (proofInFlight) return
-        val ic = currentInputConnection ?: return
-        ic.finishComposingText()
-        val selection = ic.getSelectedText(0)?.toString()
-        val fromSelection = !selection.isNullOrEmpty()
-        val text: String
-        val before: String
-        val after: String
-        val beforeLen: Int
-        val afterLen: Int
-        val caretAtTap = cursorPos
-        if (fromSelection) {
-            text = selection!!
-            if (text.length > proofMaxSelection) {
-                Log.w("ShadeService", "proofread: selection too long, refusing")
-                return
-            }
-            before = ""; after = ""
-            beforeLen = 0; afterLen = 0
-        } else {
-            before = ic.getTextBeforeCursor(PROOFREAD_BEFORE, 0)?.toString() ?: ""
-            after = ic.getTextAfterCursor(PROOFREAD_AFTER, 0)?.toString() ?: ""
-            if (before.isBlank() && after.isBlank()) {
-                Toast.makeText(this, R.string.proofread_nothing, Toast.LENGTH_SHORT).show()
-                return
-            }
-            text = before + after
-            beforeLen = before.length
-            afterLen = after.length
-        }
-        proofInFlight = true
-        proofJob = scope.launch {
-            try {
-                val result = withContext(Dispatchers.Default) { proofreader.proofread(text) }
-                val conn = currentInputConnection ?: return@launch
-                if (result.fixCount == 0 || result.text == text) {
-                    Toast.makeText(this@ShadeService, R.string.proofread_clean, Toast.LENGTH_SHORT).show()
-                    return@launch
-                }
-                // Re-validate the snapshot: typing, caret moves or a field switch between
-                // tap and apply would otherwise make deleteSurroundingText/commitText
-                // destroy text the model never saw. Abort silently (logged) instead.
-                if (fromSelection) {
-                    if (conn.getSelectedText(0)?.toString() != text) {
-                        Log.w("ShadeService", "proofread: selection changed mid-flight, aborting")
-                        return@launch
-                    }
-                } else {
-                    val nowBefore = conn.getTextBeforeCursor(beforeLen, 0)?.toString()
-                    val nowAfter = conn.getTextAfterCursor(afterLen, 0)?.toString()
-                    if (nowBefore != before || nowAfter != after) {
-                        Log.w("ShadeService", "proofread: text changed mid-flight, aborting")
-                        return@launch
-                    }
-                }
-                conn.beginBatchEdit()
-                try {
-                    if (fromSelection) {
-                        conn.commitText(result.text, 1)
-                    } else {
-                        conn.deleteSurroundingText(beforeLen, afterLen)
-                        conn.commitText(result.text, 1)
-                        // Restore the caret to where it was (end of the "before" half,
-                        // clamped into the new text) instead of leaving it at the end
-                        // of the whole proofread span.
-                        if (caretAtTap >= beforeLen) {
-                            val pos = (caretAtTap - beforeLen) + minOf(beforeLen, result.text.length)
-                            conn.setSelection(pos, pos)
-                        }
-                    }
-                } finally {
-                    conn.endBatchEdit()
-                }
-                Toast.makeText(
-                    this@ShadeService,
-                    resources.getQuantityString(R.plurals.proofread_fixes, result.fixCount, result.fixCount),
-                    Toast.LENGTH_SHORT
-                ).show()
-            } finally {
-                proofInFlight = false
-            }
-        }
     }
 
     // ------------------------------------------------------------------ remove suggestion
@@ -3893,8 +3775,5 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
         // 4o — autocorrect confidence threshold. Combined with the typing-speed
         // adjustment in [endWord] to gate aggressive autocorrects.
         private const val AUTOCORRECT_CONFIDENCE_THRESHOLD = 0.85f
-        // Proof tool fetch window: chars before/after the cursor when nothing is selected.
-        private const val PROOFREAD_BEFORE = 4000
-        private const val PROOFREAD_AFTER = 1000
     }
 }

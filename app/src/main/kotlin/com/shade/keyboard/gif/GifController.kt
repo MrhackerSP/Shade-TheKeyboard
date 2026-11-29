@@ -35,8 +35,8 @@ class GifController(
     val loader = GifImageLoader(context, scope)
     val panel = GifPanel(context, loader, this)
 
-    // The client is rebuilt whenever the effective API key changes (build-time key or the
-    // runtime key pasted in the panel's setup card), so a saved key works immediately.
+    // The client is rebuilt whenever the effective API key changes (build-time key or
+    // the key saved in Settings), so a saved key works immediately.
     private var clientInstance: GifClient? = null
     private var clientKey: String? = null
 
@@ -69,7 +69,8 @@ class GifController(
         activeQuery = ""
         panel.reset()
         when {
-            client == null -> panel.showSetup()
+            // No key configured: point the user at Settings instead of capturing one here.
+            client == null -> panel.showStatus(context.getString(R.string.gif_key_missing))
             !consented -> panel.showConsent()
             else -> loadFirst("")
         }
@@ -89,20 +90,16 @@ class GifController(
 
     fun type(text: String) {
         if (!isOpen) return
-        // While the API-key setup card is open, keystrokes feed the key field instead of the query.
-        if (panel.isCapturingKey) { panel.appendKeyInput(text); return }
         if (panel.isSearching) panel.typeIntoSearch(text)
     }
 
     fun backspace() {
         if (!isOpen) return
-        if (panel.isCapturingKey) { panel.backspaceKeyInput(); return }
         if (panel.isSearching) panel.searchBackspace()
     }
 
     fun submit() {
         if (!isOpen) return
-        if (panel.isCapturingKey) { panel.submitKeyInput(); return }
         if (panel.isSearching) panel.submitSearch()
     }
 
@@ -119,13 +116,6 @@ class GifController(
     override fun onConsent() {
         prefs.edit().putBoolean(KEY_CONSENT, true).apply()
         loadFirst("")
-    }
-
-    override fun onApiKeySaved(key: String) {
-        prefs.edit().putString(GifConfig.KEY_PREF, key.trim()).apply()
-        GifConfig.applyPrefs(prefs)
-        panel.showStatus(context.getString(R.string.gif_key_saved))
-        if (consented) loadFirst("") else panel.showConsent()
     }
 
     override fun onQueryEdited(query: String) {

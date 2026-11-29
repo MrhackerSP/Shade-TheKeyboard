@@ -29,19 +29,17 @@ import com.shade.keyboard.Themes
  * GIF picker laid out like the emoji panel: two pieces.
  *
  *  - [header] — ShadeService pins this above the keyboard content, directly in
- *    the place of the suggestion strip. It holds a back button, the
- *    emoji-style search field (rounded pill, magnifier icon, ✕ clear) and the
- *    first-run setup card for pasting a GIF API key.
+ *    the place of the suggestion strip. It holds a back button and the
+ *    emoji-style search field (rounded pill, magnifier icon, ✕ clear).
  *  - the panel body itself — a vertically scrolling two-column grid of animated
  *    thumbnails (trending results first; searches replace it), plus a centered
- *    overlay for status messages and the one-time consent notice.
+ *    overlay for status messages (including "add the GIF API key in settings"
+ *    when no key is configured) and the one-time consent notice.
  *
  * Typing model (mirrors the emoji search box): tapping the field hides the grid
  * and raises the real keyboard below the header — [onInputModeChanged] tells the
  * service — and the service routes every keystroke into the query via
  * [typeIntoSearch]/[searchBackspace], with Enter submitting ([submitSearch]).
- * While no API key is configured the setup card captures the forwarded
- * keystrokes instead ([appendKeyInput]/[backspaceKeyInput]/[submitKeyInput]).
  */
 // Built programmatically with its dependencies; never inflated from XML.
 @SuppressLint("ViewConstructor")
@@ -57,9 +55,6 @@ class GifPanel(
         fun onNearEnd()
         fun onConsent()
 
-        /** Called with the API key the user typed in the setup card (already trimmed). */
-        fun onApiKeySaved(key: String)
-
         /** The query text changed while the user types (the controller runs the debounced live search). */
         fun onQueryEdited(query: String)
 
@@ -74,20 +69,12 @@ class GifPanel(
 
     // ── Header (lives in the service's root layout, above the keyboard content) ──
 
-    /** Back button + search field row + setup card; replaces the suggestion strip in GIF mode. */
+    /** Back button + search field row; replaces the suggestion strip in GIF mode. */
     val header = LinearLayout(context)
 
     private val closeBtn = TextView(context)
     private val searchField = EditText(context)
     private val searchClear = TextView(context)
-    private val attribution = TextView(context)
-
-    // Setup card (shown while no API key is configured): message + key field + save button.
-    private val setupCard = LinearLayout(context)
-    private val keyMessage = TextView(context)
-    private val keyField = EditText(context)
-    private val keySaveBtn = TextView(context)
-    private var capturingKey = false
 
     // ── Body: vertical grid + status/consent overlay ────────────────────────
 
@@ -99,20 +86,17 @@ class GifPanel(
     private var searchMode = false
 
     /**
-     * Fired when the search field is activated or dismissed, or when the setup card
-     * starts/stops capturing the keyboard. ShadeService uses it to swap the GIF grid
-     * for the real keyboard underneath the header (same model as the emoji search).
+     * Fired when the search field is activated or dismissed. ShadeService uses it to
+     * swap the GIF grid for the real keyboard underneath the header (same model as the
+     * emoji search).
      */
     var onInputModeChanged: ((Boolean) -> Unit)? = null
 
     /** True while the user is typing a GIF search (keyboard visible below the header). */
     val isSearching: Boolean get() = searchMode
 
-    /** True while the forwarded keystrokes feed the API key field. */
-    val isCapturingKey: Boolean get() = capturingKey
-
-    /** True while the panel owns the keyboard (query typing or API-key capture). */
-    val ownsKeyboard: Boolean get() = searchMode || capturingKey
+    /** True while the panel owns the keyboard (query typing). */
+    val ownsKeyboard: Boolean get() = searchMode
 
     private val items = ArrayList<GifItem>()
 
@@ -172,7 +156,7 @@ class GifPanel(
         buildGrid()
     }
 
-    /** Header = back button + search field row, plus the setup card (hidden until needed). */
+    /** Header = back button + search field row. */
     private fun buildHeader() {
         header.orientation = LinearLayout.VERTICAL
 
@@ -234,47 +218,7 @@ class GifPanel(
         searchClear.visibility = View.GONE
         searchClear.setOnClickListener { clearQuery() }
         row.addView(searchClear, LinearLayout.LayoutParams(dp(40f), LinearLayout.LayoutParams.MATCH_PARENT))
-
-        attribution.text = context.getString(R.string.gif_powered_by)
-        attribution.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-        attribution.typeface = Typeface.DEFAULT_BOLD
-        attribution.setPadding(dp(8f), 0, 0, 0)
-        row.addView(attribution, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40f)))
         header.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-
-        // Setup card: explains that a free API key is needed and captures the key the user
-        // types on the keyboard below. Keys typed on the Shade keyboard are forwarded into
-        // the field at the cursor (see appendKeyInput / backspaceKeyInput);
-        // showSoftInputOnFocus=false keeps the system IME from ever opening on top of this
-        // keyboard.
-        setupCard.orientation = LinearLayout.VERTICAL
-        setupCard.gravity = Gravity.CENTER
-        setupCard.visibility = View.GONE
-        keyMessage.text = context.getString(R.string.gif_needs_key_message)
-        keyMessage.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        keyMessage.gravity = Gravity.CENTER
-        keyMessage.setPadding(dp(16f), dp(4f), dp(16f), 0)
-        setupCard.addView(keyMessage, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-
-        keyField.hint = context.getString(R.string.gif_key_hint)
-        keyField.isSingleLine = true
-        keyField.maxLines = 1
-        keyField.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-        keyField.gravity = Gravity.CENTER_VERTICAL
-        keyField.setPadding(dp(12f), 0, dp(12f), 0)
-        keyField.showSoftInputOnFocus = false
-        setupCard.addView(keyField, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(36f)).apply {
-            marginStart = dp(24f); marginEnd = dp(24f); topMargin = dp(8f)
-        })
-
-        keySaveBtn.text = context.getString(R.string.gif_key_save)
-        keySaveBtn.gravity = Gravity.CENTER
-        keySaveBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-        keySaveBtn.typeface = Typeface.DEFAULT_BOLD
-        keySaveBtn.setPadding(dp(20f), dp(8f), dp(20f), dp(8f))
-        keySaveBtn.setOnClickListener { saveKey() }
-        setupCard.addView(keySaveBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10f) })
-        header.addView(setupCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
     }
 
     private fun buildGrid() {
@@ -313,7 +257,7 @@ class GifPanel(
     // ── Search mode ───────────────────────────────────────────────────────
 
     private fun enterSearch() {
-        if (capturingKey || searchMode) return
+        if (searchMode) return
         searchMode = true
         searchField.requestFocus()
         syncRowChrome()
@@ -350,11 +294,8 @@ class GifPanel(
      */
     fun reset() {
         searchMode = false
-        capturingKey = false
-        searchField.isEnabled = true
         searchField.setText("")
         searchField.clearFocus()
-        setupCard.visibility = View.GONE
         consentBtn.visibility = View.GONE
         overlay.visibility = View.GONE
         syncRowChrome()
@@ -380,109 +321,12 @@ class GifPanel(
     private fun syncRowChrome() {
         val hasText = searchField.text.isNotEmpty()
         searchClear.visibility = if (searchMode || hasText) View.VISIBLE else View.GONE
-        attribution.visibility = if (!searchMode && !hasText) View.VISIBLE else View.GONE
-    }
-
-    // ── Setup card (no API key configured) ──────────────────────────────────
-
-    /**
-     * Setup card: explains that a free API key is needed and captures the key the user
-     * types on the keyboard below. The card lives in the header (below the search row),
-     * the grid steps aside for the keyboard until the key is saved.
-     */
-    fun showSetup() {
-        if (searchMode) exitSearchInternal()
-        capturingKey = true
-        searchField.isEnabled = false
-        keyField.setText("")
-        keyMessage.text = context.getString(R.string.gif_needs_key_message)
-        setupCard.visibility = View.VISIBLE
-        overlay.visibility = View.GONE
-        onInputModeChanged?.invoke(true)
-        // Only after everything is visible: requestFocus on a view inside GONE parents is a
-        // no-op. Cursor lands in the field right away, so long-press → Paste works without
-        // a tap first.
-        keyField.requestFocus()
-    }
-
-    /** Inserts forwarded keyboard text at the cursor (replacing any selection). */
-    fun appendKeyInput(text: String) {
-        if (!capturingKey) return
-        restoreSetupMessage()
-        val sb = keyField.editableText
-        var start = keyField.selectionStart
-        var end = keyField.selectionEnd
-        if (start < 0 || end < 0 || start > sb.length || end > sb.length) {
-            start = sb.length; end = start
-        }
-        val from = minOf(start, end)
-        val to = maxOf(start, end)
-        sb.replace(from, to, text)
-        if (sb.length > MAX_KEY) sb.delete(MAX_KEY, sb.length)
-        keyField.setSelection(minOf(from + text.length, sb.length))
-    }
-
-    /** Deletes the current selection, or the code point before the cursor. */
-    fun backspaceKeyInput() {
-        if (!capturingKey) return
-        restoreSetupMessage()
-        val sb = keyField.editableText
-        var start = keyField.selectionStart
-        var end = keyField.selectionEnd
-        if (start < 0 || end < 0 || start > sb.length || end > sb.length) {
-            start = sb.length; end = start
-        }
-        if (start != end) {
-            val from = minOf(start, end)
-            sb.delete(from, maxOf(start, end))
-            keyField.setSelection(from)
-            return
-        }
-        if (start > 0) {
-            val delStart = sb.toString().offsetByCodePoints(start, -1)
-            sb.delete(delStart, start)
-        }
-    }
-
-    /** Enter on the keyboard (or the Save button) persists the key via the controller. */
-    fun submitKeyInput() {
-        if (!capturingKey) return
-        saveKey()
-    }
-
-    private fun saveKey() {
-        val key = keyField.text.toString().trim()
-        if (key.isEmpty()) {
-            // Inline feedback in the card — the grid is hidden while the keyboard
-            // captures the key, so the overlay in the grid area can't carry the message.
-            keyMessage.text = context.getString(R.string.gif_key_hint)
-            return
-        }
-        leaveSetup()
-        callbacks.onApiKeySaved(key)
-    }
-
-    /** Restores the full setup instructions after the "empty key" inline hint. */
-    private fun restoreSetupMessage() {
-        if (capturingKey && keyMessage.text.toString() != context.getString(R.string.gif_needs_key_message)) {
-            keyMessage.text = context.getString(R.string.gif_needs_key_message)
-        }
-    }
-
-    private fun leaveSetup() {
-        if (!capturingKey) return
-        capturingKey = false
-        keyField.clearFocus()
-        setupCard.visibility = View.GONE
-        searchField.isEnabled = true
-        onInputModeChanged?.invoke(false)
     }
 
     // ── Grid content ──────────────────────────────────────────────────────
 
     /** Replaces the grid contents, or appends the next page to them. */
     fun showItems(newItems: List<GifItem>, append: Boolean) {
-        if (capturingKey) leaveSetup()
         if (append) {
             val from = items.size
             items.addAll(newItems)
@@ -505,7 +349,6 @@ class GifPanel(
 
     /** Shows a message in place of the grid (null hides it). */
     fun showStatus(message: String?) {
-        if (capturingKey) leaveSetup()
         consentBtn.visibility = View.GONE
         if (message == null) {
             overlay.visibility = View.GONE
@@ -517,7 +360,6 @@ class GifPanel(
 
     /** First-use notice: nothing is sent to the GIF provider until the person taps Continue. */
     fun showConsent() {
-        if (capturingKey) leaveSetup()
         clearGrid()
         status.text = context.getString(R.string.gif_consent_message)
         consentBtn.visibility = View.VISIBLE
@@ -539,22 +381,9 @@ class GifPanel(
         }
         TextViewCompat.setCompoundDrawableTintList(searchField, ColorStateList.valueOf(t.hint))
         searchClear.setTextColor(t.hint)
-        attribution.setTextColor(t.hint)
         status.setTextColor(t.hint)
         consentBtn.setTextColor(t.accentText)
         consentBtn.background = GradientDrawable().apply {
-            cornerRadius = dp(18f).toFloat()
-            setColor(t.accent)
-        }
-        keyMessage.setTextColor(t.hint)
-        keyField.setTextColor(t.text)
-        keyField.setHintTextColor(t.hint)
-        keyField.background = GradientDrawable().apply {
-            cornerRadius = dp(14f).toFloat()
-            setColor(t.keyFn)
-        }
-        keySaveBtn.setTextColor(t.accentText)
-        keySaveBtn.background = GradientDrawable().apply {
             cornerRadius = dp(18f).toFloat()
             setColor(t.accent)
         }
@@ -565,6 +394,5 @@ class GifPanel(
         private const val THUMB_HEIGHT_DP = 100
         private const val GIF_COLUMNS = 2
         private const val MAX_QUERY = 60
-        private const val MAX_KEY = 80
     }
 }

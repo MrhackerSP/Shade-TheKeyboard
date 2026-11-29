@@ -137,16 +137,16 @@
 
     <!-- Emoji panel -->
     <string name="emoji_search_hint">Search emoji</string>
+    <string name="emoji_close">Back to keyboard</string>
 
     <!-- GIF picker (online) -->
     <string name="gif_search_hint">Search GIFs</string>
-    <string name="gif_powered_by">Powered by the GIF provider</string>
     <string name="gif_close">Close GIF picker</string>
     <string name="gif_item">GIF</string>
     <string name="gif_loading">Loading…</string>
     <string name="gif_no_results">No GIFs found</string>
     <string name="gif_error">Couldn’t load GIFs. Check your connection.</string>
-    <string name="gif_needs_key_message">Get a free key from your GIF provider\'s website, then paste it below. The key stays on this device.</string>
+    <string name="gif_key_missing">Add Klipy GIF API key in settings</string>
     <string name="gif_key_hint">Paste API key</string>
     <string name="gif_key_save">Save</string>
     <string name="gif_key_saved">API key saved — GIFs enabled</string>
@@ -298,13 +298,6 @@
     <string name="info_about">Shade is an open-source keyboard. Typing, suggestions and learning all happen on your device. The internet is only used by features you choose to use, such as GIFs and update checks. No tracking.</string>
     <string name="info_no_results">No settings found. Try a different search term.</string>
 
-    <!-- Proofread ("Proof" toolbar tool) -->
-    <string name="proofread_nothing">Nothing to proofread</string>
-    <string name="proofread_clean">Looks good — no fixes needed</string>
-    <plurals name="proofread_fixes">
-        <item quantity="one">Proofread — %d fix applied</item>
-        <item quantity="other">Proofread — %d fixes applied</item>
-    </plurals>
     <string name="translator_disabled">Translator is turned off in Settings</string>
     <string name="translator_blocked_secure">Translator is unavailable in password fields</string>
 

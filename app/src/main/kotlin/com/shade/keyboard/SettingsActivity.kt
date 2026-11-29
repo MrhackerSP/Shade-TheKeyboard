@@ -365,8 +365,8 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     /**
-     * GIF API key editor — writes the same pref the GIF panel's setup
-     * card uses ([GifConfig.KEY_PREF]). Saving an empty key clears the runtime
+     * GIF API key editor — writes the pref the GIF client reads
+     * ([GifConfig.KEY_PREF]). Saving an empty key clears the runtime
      * override so the build-time key applies again.
      */
     internal fun showGifApiKeyDialog(prefs: SharedPreferences) {

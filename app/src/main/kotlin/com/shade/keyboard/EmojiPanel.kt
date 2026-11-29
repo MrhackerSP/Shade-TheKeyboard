@@ -84,6 +84,7 @@ class EmojiPanel(
     private val resultsRow = LinearLayout(context)
     private val searchField = EditText(context)
     private val searchClear = TextView(context)
+    private val backBtn = TextView(context)
 
     private var searchMode = false
 
@@ -134,6 +135,19 @@ class EmojiPanel(
     }
 
     private fun dp(v: Float) = (v * resources.displayMetrics.density).toInt()
+
+    /**
+     * Display form of an emoji: strips U+FE0F (variation selector-16).
+     *
+     * The bundled Noto Color Emoji encodes every ZWJ-sequence ligature rule
+     * WITHOUT variation selectors — its cmap has no FE0F mapping at all — so a
+     * fully-qualified RGI string like ❤️‍🩹 (U+2764 U+FE0F U+200D U+1FA79) fails
+     * to match the font's GSUB ligature and renders as the separate component
+     * emoji (heart + bandage). Stripping the selector for display lets the
+     * sequence ligate into one glyph. The original string is still what gets
+     * inserted on tap, so the app's text field keeps the canonical form.
+     */
+    private fun displayEmoji(s: String) = s.replace("\uFE0F", "")
 
     // ── Unified list item types ───────────────────────────────────────────
 
@@ -215,7 +229,7 @@ class EmojiPanel(
                 }
                 is ListItem.EmojiItem -> {
                     val view = holder.itemView as TextView
-                    view.text = item.emoji
+                    view.text = displayEmoji(item.emoji)
                     view.setOnClickListener {
                         recordRecent(item.emoji)
                         onEmoji(item.emoji)
@@ -295,6 +309,14 @@ class EmojiPanel(
         searchClear.visibility = GONE
         searchClear.setOnClickListener { exitSearch() }
 
+        // Back button on the left of the search field, mirroring the GIF panel's:
+        // closes the emoji panel and returns to the keyboard.
+        backBtn.text = "←"
+        backBtn.textSize = 18f
+        backBtn.gravity = Gravity.CENTER
+        backBtn.contentDescription = context.getString(R.string.emoji_close)
+        backBtn.setOnClickListener { onBack() }
+
         val searchRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -303,6 +325,7 @@ class EmojiPanel(
             // tapping the field itself — one tap, keyboard up.
             setOnClickListener { enterSearch() }
         }
+        searchRow.addView(backBtn, LayoutParams(dp(40f), dp(40f)))
         searchRow.addView(searchField, LayoutParams(0, dp(40f), 1f))
         searchRow.addView(searchClear, LayoutParams(dp(40f), LayoutParams.MATCH_PARENT))
         header.addView(searchRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
@@ -466,7 +489,7 @@ class EmojiPanel(
         resultsRow.removeAllViews()
         for (emoji in searchResults) {
             val tv = TextView(context).apply {
-                text = emoji
+                text = displayEmoji(emoji)
                 textSize = 26f
                 gravity = Gravity.CENTER
                 typeface = ShadeFonts.emoji(context)
@@ -581,6 +604,7 @@ class EmojiPanel(
         }
         TextViewCompat.setCompoundDrawableTintList(searchField, ColorStateList.valueOf(t.hint))
         searchClear.setTextColor(t.hint)
+        backBtn.setTextColor(t.text)
         abc.setTextColor(t.text)
         del.setColorFilter(t.text)
         paintTabs()
@@ -629,7 +653,7 @@ class EmojiPanel(
         }
         variants.forEach { variant ->
             val tv = TextView(context).apply {
-                text = variant
+                text = displayEmoji(variant)
                 textSize = 24f
                 gravity = Gravity.CENTER
                 typeface = ShadeFonts.emoji(context)
