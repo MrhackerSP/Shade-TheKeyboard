@@ -34,7 +34,12 @@ class SuggestionFinalizerTest {
     }
 
     @Test fun grammarCorrectionLeadsWhenWordIsUnknown() {
-        assertEquals(listOf("there", "them", "their"), fin("their", false, listOf("them"), grammarTop = "there"))
+        // Correction leads; the typed word keeps its usual unknown-word slot
+        // right behind it, best ranked alternative third.
+        assertEquals(listOf("there", "their", "them"), fin("their", false, listOf("them"), grammarTop = "there"))
+        // With 2+ ranked candidates the old [grammarTop, ranked..., prefix] cut
+        // to 3 dropped the typed word from the strip entirely.
+        assertEquals(listOf("there", "their", "them"), fin("their", false, listOf("them", "theirs"), grammarTop = "there"))
     }
 
     @Test fun grammarCorrectionIgnoredWhenWordIsKnown() {
