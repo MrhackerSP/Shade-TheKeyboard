@@ -1,6 +1,8 @@
 package com.shade.keyboard.gif
 
 import android.content.Context
+import android.content.Intent
+import com.shade.keyboard.SettingsActivity
 import com.shade.keyboard.ShadeLog
 import android.content.SharedPreferences
 import com.shade.keyboard.R
@@ -70,7 +72,16 @@ class GifController(
         panel.reset()
         when {
             // No key configured: point the user at Settings instead of capturing one here.
-            client == null -> panel.showStatus(context.getString(R.string.gif_key_missing))
+            // The notice is tappable — it used to be a dead-end status line.
+            client == null -> panel.showStatus(
+                context.getString(R.string.gif_key_missing),
+                onClick = {
+                    context.startActivity(
+                        Intent(context, SettingsActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
+            )
             !consented -> panel.showConsent()
             else -> loadFirst("")
         }

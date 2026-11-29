@@ -53,6 +53,18 @@ class BigramModel(private val ctx: Context) {
         if (stats.observe(prev2, prev1, word)) dirty = true
     }
 
+    /**
+     * Decayed (prev1 → word) co-occurrence count, 0 if unseen. Exposed for the
+     * neural ranking features (x[47]): this is the PERSISTENT personal bigram
+     * evidence — the session-only count misses everything typed before the
+     * current session even though the data is right here on disk.
+     */
+    @Synchronized
+    fun bigramCount(prev1: String?, word: String): Float {
+        if (prev1.isNullOrBlank()) return 0f
+        return bigrams[prev1.trim().lowercase()]?.get(word.trim().lowercase()) ?: 0f
+    }
+
     @Synchronized
     fun predict(prev2: String?, prev1: String?, max: Int): List<Pair<String, Float>> =
         stats.predict(prev2, prev1, max, staticNext)

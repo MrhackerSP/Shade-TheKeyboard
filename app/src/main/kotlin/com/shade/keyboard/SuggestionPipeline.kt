@@ -29,6 +29,25 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
         s.length in 1..30 && s.any { it.isLetter() } &&
             !s.any { it.isWhitespace() } && s.all { isWordChar(it) }
 
+    /** Standard DP edit distance (insert/delete/substitute) — small inputs only. */
+    private fun levDistance(a: String, b: String): Int {
+        val dp = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            var prev = dp[0]
+            dp[0] = i
+            for (j in 1..b.length) {
+                val cur = dp[j]
+                dp[j] = minOf(
+                    dp[j] + 1,
+                    dp[j - 1] + 1,
+                    prev + if (a[i - 1] == b[j - 1]) 0 else 1
+                )
+                prev = cur
+            }
+        }
+        return dp[b.length]
+    }
+
     internal fun learnedRankCandidates(
         candidates: List<String>,
         typedPrefix: String,
@@ -38,14 +57,18 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
         if (candidates.size <= 1) return candidates
         val prev1 = contextWords.lastOrNull()
         val modelWeight = if (dictIds().split(',').firstOrNull()?.trim()?.equals("en", ignoreCase = true) == true) 0.70f else 0.50f
-        val ranked = candidates.take(8).mapIndexed { index, candidate ->
+        val ranked = candidates.take(12).mapIndexed { index, candidate ->
             val base = 1f / (index + 1)
             val features = RankingFeatureExtractor.extract(
                 candidate = candidate,
                 typedWord = typedPrefix,
                 typeCode = RankingFeatureExtractor.TYPE_WORD,
                 userUnigramCount = userWordMemory.count(candidate),
-                userBigramCount = sessionBigramBoost.bigramCount(prev1, candidate)
+                // x[47] folds session AND persistent bigram evidence: the model's
+                // personal-bigram input used to be session-only, discarding every
+                // (prev → word) pair typed before this session.
+                userBigramCount = sessionBigramBoost.bigramCount(prev1, candidate) +
+                    dict.persistentBigramCount(prev1, candidate)
             )
             candidate to (base to features)
         }
@@ -56,6 +79,7 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
         }
         val newRankedFeatures = HashMap<String, FloatArray>(ranked.size)
         val newRawScores = HashMap<String, Float>(ranked.size)
+        val newLearnedScores = HashMap<String, Float>(ranked.size)
         val rescored = ranked.mapIndexed { index, item ->
             val candidate = item.first
             val features = item.second.second
@@ -70,6 +94,7 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
             newRankedFeatures[candidate] = features
             newRawScores[candidate] = raw
             val combined = (1f - modelWeight) * base + modelWeight * modelScore + learnedBoost + sessionBoost
+            newLearnedScores[candidate.lowercase()] = combined
             candidate to combined
         }
         // Atomic reference swap: clear()+putAll() on the LIVE map exposed an empty
@@ -77,7 +102,8 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
         // training silently skipped).
         lastRankedFeatures = newRankedFeatures
         lastRawRankerScores = newRawScores
-        return rescored.sortedByDescending { it.second }.map { it.first } + candidates.drop(8)
+        lastLearnedScores = newLearnedScores
+        return rescored.sortedByDescending { it.second }.map { it.first } + candidates.drop(12)
     }}
 
     /** One in-flight engine reload at a time: without this guard every keystroke
@@ -108,7 +134,8 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
                 typedWord = prefix,
                 typeCode = RankingFeatureExtractor.TYPE_WORD,
                 userUnigramCount = userWordMemory.count(word),
-                userBigramCount = sessionBigramBoost.bigramCount(prev1, word)
+                userBigramCount = sessionBigramBoost.bigramCount(prev1, word) +
+                    dict.persistentBigramCount(prev1, word)
             )
             addF[word] = features
             addS[word] = runCatching { rankingScorer?.score(features) ?: 0f }.getOrDefault(0f)
@@ -176,25 +203,42 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
                     val trigramNext = HeuristicSuggestionEngine.trigram(contextWords, null, 8)
                     val phraseNext = HeuristicSuggestionEngine.phrase(prev1, 6)
                     val grammarNext = GrammarEngine.predictNext(contextWords, 6)
+                    // Personalization sources for the next-word pool: per-app
+                    // vocabulary and the user's learned words — this path had no
+                    // personalization at all before.
+                    val personalNext = (
+                        perAppVocabSnapshot.topWords().take(3) +
+                            userWordMemory.snapshot().entries
+                                .sortedByDescending { it.value }
+                                .take(3)
+                                .map { it.key }
+                        ).distinct()
                     val merged = CandidateRanker.mergeNextWordScored(
                         neural = CandidateRanker.scoredByPosition(neuralNext),
                         heuristics = CandidateRanker.scoredByPosition(smartNext) +
                             CandidateRanker.scoredByPosition(trigramNext) +
                             CandidateRanker.scoredByPosition(grammarNext) +
-                            CandidateRanker.scoredByPosition(phraseNext),
+                            CandidateRanker.scoredByPosition(phraseNext) +
+                            CandidateRanker.scoredByPosition(personalNext),
                         dictionary = CandidateRanker.scoredByPosition(dictionaryNext),
-                        limit = 3
+                        // Widen the pool: the old cut to 3 ran BEFORE the learned
+                        // rerank, so personal/per-app/session boosts could only
+                        // reorder 3 words. Rescore ~10, then take 3 below.
+                        limit = 10
                     )
-                    val learned = safeSuggestion(merged) {
+                    // Rejection + offensive filters BEFORE the rescore, so a word
+                    // the user removed can't win the learned rerank.
+                    val filtered = rejectionTracker.filter(filterOffensive(merged))
+                    val learned = safeSuggestion(filtered) {
                         withContext(Dispatchers.Default) {
                             learnedRankCandidates(
-                                candidates = merged,
+                                candidates = filtered,
                                 typedPrefix = "",
                                 contextWords = contextWords
                             )
                         }
                     }
-                    val finalMerged = learned.ifEmpty { merged }
+                    val finalMerged = (learned.ifEmpty { filtered }).take(3)
                     val list: List<String> = when {
                         finalMerged.isNotEmpty() -> centerBest(filterOffensive(finalMerged))
                         atSentenceEndBeforeCursor() && isEnglishLocale() -> listOf("The", "I", "I'm")
@@ -214,6 +258,17 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
         val touches = if (composingActive) touchTrace.last(touchTrace.size()) else emptyList()
         val layout = kbKeyLayout()
         val neuralCtx = neuralContext(typedWord)
+        // Cache probe BEFORE the debounce: a repeated context (or a quick
+        // backspace-retype) hits the memoized list instantly instead of waiting
+        // out the 32ms debounce + full pipeline latency.
+        com.shade.keyboard.engine.SuggestionCache.salt =
+            "$configuredLocale|$incognito|" +
+                "${currentAppPackage().orEmpty()}|$phraseSuggestionsOn|$blockOffensiveOn|$learningGeneration"
+        com.shade.keyboard.engine.SuggestionCache.get(prev2, prev1, prefix)?.let { cached ->
+            ensureFinalShownFeatures(cached, prefix, prev1)
+            setCandidates(cached)
+            return
+        }
         suggestDebounceJob = scope.launch {
             delay(ShadeService.SUGGEST_DEBOUNCE_MS)
             if (!isActive) return@launch
@@ -272,7 +327,12 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
                 val stage3 = if (stage2.size >= 2 && layout != null && touches.isNotEmpty()) {
                     val a = stage2[0]
                     val b = stage2[1]
-                    if (a.length == b.length && a.take(2) == b.take(2)) {
+                    // Wider spatial gate: the old same-length+same-first-two-letters
+                    // case almost never fired. Near-ties within edit distance 1 are
+                    // equally ambiguous — let the touch trace decide those too.
+                    if ((a.length == b.length && a.take(2) == b.take(2)) ||
+                        (prefix.length >= 3 && levDistance(a, b) <= 1)
+                    ) {
                         SpatialScorer.tiebreak(stage2, touches, layout)
                     } else stage2
                 } else stage2
@@ -294,20 +354,32 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
                         )
                     }
                 }
-                val injections = ArrayList<Pair<Float, List<String>>>(8)
+                // Edit-distance-1 candidates (SymSpell-style) for unknown prefixes:
+                // the strictStage1 startsWith filter can never surface a mid-word
+                // typo fix ("helo"→"hello", "teh"→"the"), so the pool gets them
+                // explicitly and the learned rerank decides whether they fit.
+                if (!known && prefix.length in 2..24) {
+                    val edits1 = dict.symSpellCandidates(prefix)
+                        .filter { it.length in 1..24 && levDistance(prefix, it) <= 2 }
+                        .take(8)
+                    if (edits1.isNotEmpty()) ranked = (ranked + edits1).distinct()
+                }
+                // (weight, source, candidates) — the source label drives the
+                // per-source acceptance learning in SuggestionSourceWeights.
+                val injections = ArrayList<Triple<Float, String, List<String>>>(8)
                 if (phraseSuggestionsOn) {
                     val phraseCompletions = com.shade.keyboard.engine.PhraseCompletion
                         .suggestPhraseCompletions(contextWords, prefix, limit = 3)
-                    if (phraseCompletions.isNotEmpty()) injections.add(0.90f to phraseCompletions)
+                    if (phraseCompletions.isNotEmpty()) injections.add(Triple(0.90f, "phrase", phraseCompletions))
                 } else {
                     val phraseCompletions = com.shade.keyboard.engine.PhraseCompletion
                         .suggestPhraseCompletions(contextWords, prefix, limit = 3)
                         .filter { !it.contains(' ') }
-                    if (phraseCompletions.isNotEmpty()) injections.add(0.90f to phraseCompletions)
+                    if (phraseCompletions.isNotEmpty()) injections.add(Triple(0.90f, "phrase", phraseCompletions))
                 }
                 if (phraseSuggestionsOn && FieldTypeDetector.shouldSmartCompose(currentFieldType)) {
                     val smartResponses = com.shade.keyboard.engine.SmartResponseComposer.suggest(prefix, limit = 2)
-                    if (smartResponses.isNotEmpty()) injections.add(0.85f to smartResponses)
+                    if (smartResponses.isNotEmpty()) injections.add(Triple(0.85f, "smart", smartResponses))
                 }
                 val extendedContext = com.shade.keyboard.engine.CrossSentenceContext.extendContext(contextWords)
                 val rawBeforeForSentence = currentInputConnection?.getTextBeforeCursor(40, 0)?.toString().orEmpty()
@@ -317,25 +389,25 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
                     val starters = com.shade.keyboard.engine.CrossSentenceContext.sentenceStarters(prefix, limit = 2)
                     val filteredStarters = if (phraseSuggestionsOn) starters
                     else starters.filter { !it.contains(' ') }
-                    if (filteredStarters.isNotEmpty()) injections.add(0.70f to filteredStarters)
+                    if (filteredStarters.isNotEmpty()) injections.add(Triple(0.70f, "starters", filteredStarters))
                 }
                 val timeWords = com.shade.keyboard.engine.GreetingTimeBias.timeAwareWords(prefix)
-                if (timeWords.isNotEmpty()) injections.add(0.60f to timeWords)
+                if (timeWords.isNotEmpty()) injections.add(Triple(0.60f, "time", timeWords))
                 val numberSuggestions = SuggestionHeuristics.numbersForContext(extendedContext, prefix)
-                if (numberSuggestions.isNotEmpty()) injections.add(0.75f to numberSuggestions)
+                if (numberSuggestions.isNotEmpty()) injections.add(Triple(0.75f, "numbers", numberSuggestions))
                 val emojiSuggestions = com.shade.keyboard.engine.EmojiContextPredictor.suggest(prev1, limit = 2)
-                if (emojiSuggestions.isNotEmpty()) injections.add(0.50f to emojiSuggestions)
+                if (emojiSuggestions.isNotEmpty()) injections.add(Triple(0.50f, "emoji", emojiSuggestions))
                 if (prefix.isEmpty()) {
                     val nwpWords = nextWordScorer
                         ?.takeIf { it.isAvailable }
                         ?.suggest(contextWords, limit = 2)
                         .orEmpty()
-                    if (nwpWords.isNotEmpty()) injections.add(0.70f to nwpWords)
+                    if (nwpWords.isNotEmpty()) injections.add(Triple(0.70f, "nwp", nwpWords))
                 }
                 ranked = rejectionTracker.filter(ranked)
                 var prependedFix: String? = null
                 val appWords = perAppVocabSnapshot.wordsForPrefix(prefix, limit = 2)
-                if (appWords.isNotEmpty()) injections.add(0.80f to appWords)
+                if (appWords.isNotEmpty()) injections.add(Triple(0.80f, "appvocab", appWords))
                 com.shade.keyboard.engine.ConfusablePairs.correct(prefix, prev1)?.let { conf ->
                     if (ranked.none { it.equals(conf, ignoreCase = true) }) {
                         ranked = (listOf(conf) + ranked).distinct()
@@ -360,9 +432,9 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
                         .suggest(contextWords, limit = 2)
                     val kept = if (phraseSuggestionsOn) sentenceCompletions
                     else sentenceCompletions.filter { !it.contains(' ') }
-                    if (kept.isNotEmpty()) injections.add(0.85f to kept)
+                    if (kept.isNotEmpty()) injections.add(Triple(0.85f, "sentence", kept))
                 }
-                if (!known && prefix.length >= 3) {
+                if (!known && prefix.length >= 2) {
                     barSpellFix(prefix, prev1)?.let { fix ->
                         if (ranked.none { it.equals(fix, ignoreCase = true) }) {
                             ranked = (listOf(fix) + ranked).distinct()
@@ -370,8 +442,26 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
                         }
                     }
                 }
+                // Per-source weight learning: each injection's hand-set prior is
+                // scaled by its learned acceptance multiplier before the merge —
+                // the priors act as seeds that acceptance data tunes online.
+                val tunedInjections = injections.map { (weight, source, words) ->
+                    Triple(weight * suggestionSourceWeights.multiplier(source), source, words)
+                }
                 val mergedScores = com.shade.keyboard.engine.SuggestionFinalizer
-                    .mergeScoredWithScores(ranked, injections)
+                    .mergeScoredWithScores(
+                        ranked,
+                        tunedInjections.map { (w, _, words) -> w to words },
+                        rankedScores = lastLearnedScores
+                    )
+                // Attribution for the shown list: injection sources win over "ml"
+                // (a specific source beats the general ranked list).
+                val sources = HashMap<String, String>()
+                for ((_, source, words) in tunedInjections) {
+                    for (w in words) sources.putIfAbsent(w.lowercase(), source)
+                }
+                for (w in ranked) sources.putIfAbsent(w.lowercase(), "ml")
+                lastShownSources = sources
                 ranked = mergedScores.keys.toList()
                 ranked = rejectionTracker.filter(ranked)
                 ranked = com.shade.keyboard.engine.MorphologicalDiversity.deduplicate(ranked, limit = 6)
@@ -481,13 +571,17 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
         if (!rawChanged && display == shownWords) return
         if (rawChanged) {
             if (insightsAllowed() && effective.isNotEmpty()) typingStatsStore.recordSuggestionShown()
-            if (personalLearningAllowed() && effective.isNotEmpty()) {
-                acceptanceRateAdapter.recordShown()
-            }
-            if (calibratorLearningAllowed()) {
-                effective.take(3).filter { it.isNotEmpty() }.forEach { w ->
-                    lastRawRankerScores[w]?.let { raw -> confidenceCalibrator.recordShown(raw) }
-                }
+            // Episode impression state: remember the FINAL list shown for the word
+            // being typed. The shown/accepted counters are recorded ONCE per
+            // committed word (flushSuggestionEpisode from pickSuggestion / endWord)
+            // — counting here inflated "shown" ~20x per accepted word and put
+            // several SharedPreferences writes per keystroke on this path.
+            if (effective.isNotEmpty()) {
+                episodeShownList = effective
+                episodeHasBar = true
+            } else {
+                episodeShownList = emptyList()
+                episodeHasBar = false
             }
         }
         val old = shownWords
@@ -542,6 +636,47 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
         }
     }}
 
+    /**
+     * One impression per word-typing episode: the FINAL candidate list just
+     * before the word was committed. Called from the two commit paths —
+     * [pickSuggestion] (tap) and endWord (typed word, including autocorrect).
+     * A tap counts as an explicit acceptance; a typed word that was in the
+     * shown list counts as an implicit one (the user chose to keep their own
+     * spelling from the bar). An abandoned word (deleted, no commit) counts
+     * nothing — conservative, but the old per-keystroke counting was far more
+     * biased in the opposite direction.
+     */
+    internal fun flushSuggestionEpisode(acceptedWord: String?, viaTap: Boolean) { with(svc) {
+        val shownFinal = episodeShownList
+        episodeShownList = emptyList()
+        val hadBar = episodeHasBar
+        episodeHasBar = false
+        if (!hadBar || shownFinal.isEmpty() || !personalLearningAllowed()) return
+        acceptanceRateAdapter.recordShown()
+        if (acceptedWord != null) acceptanceRateAdapter.recordAccepted()
+        if (calibratorLearningAllowed()) {
+            shownFinal.take(3).filter { it.isNotEmpty() }.forEach { w ->
+                lastRawRankerScores[w]?.let { raw -> confidenceCalibrator.recordShown(raw) }
+            }
+            acceptedWord?.let {
+                lastRawRankerScores[it]?.let { raw -> confidenceCalibrator.recordAcceptance(raw) }
+            }
+        }
+        // Per-source attribution: one impression per shown candidate, one
+        // acceptance for the committed word. viaTap currently weights taps and
+        // typed-in-list acceptances equally for MEASUREMENT; the TRAINING rate
+        // differs (pickSuggestion trains taps at half rate, endWord at full).
+        for (w in shownFinal.take(3).filter { it.isNotEmpty() }) {
+            suggestionSourceWeights.recordShown(lastShownSources[w.lowercase()] ?: "ml")
+        }
+        acceptedWord?.let {
+            suggestionSourceWeights.recordAccepted(lastShownSources[it.lowercase()] ?: "ml")
+        }
+        sentencePositionScorer.recordShown(
+            sentencePositionScorer.currentPosition(contextWordsExcluding(acceptedWord.orEmpty()))
+        )
+    }}
+
     internal fun pickSuggestion(i: Int) { with(svc) {
         val w = candidates.getOrNull(i) ?: return
         if (w.isEmpty()) return
@@ -554,8 +689,9 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
         val prev1 = prevWords.lastOrNull()
         val prev2 = prevWords.dropLast(1).lastOrNull()
         val learnable = isLearnableWord(w) && !wasClipboardChip
+        // One impression for this episode + an explicit tap acceptance.
+        flushSuggestionEpisode(w.takeIf { learnable }, viaTap = true)
         if (personalLearningAllowed() && learnable) {
-            acceptanceRateAdapter.recordAccepted()
             onlineRankerTrainer.setLearningRateMultiplier(acceptanceRateAdapter.learningRateMultiplier())
         }
         if (learnable) sessionBigramBoost.observeBigram(prev1, w)
@@ -565,7 +701,10 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
         }
         if (learnable && learnOn && personalLearningAllowed()) {
             if (userWordMemory.score(w) <= 0f) learningGeneration++
-            userWordMemory.bump(w)
+            // Half-weight bump: a tapped suggestion used to raise its own
+            // ranking features at full strength (self-reinforcement). A fully
+            // typed word is the stronger personalization signal — see endWord.
+            userWordMemory.bump(w, 0.5f)
         }
         if (learnable && adaptiveLearningAllowed()) {
             adaptiveWordMemory.record(w)
@@ -579,7 +718,11 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
                     val negatives = lastShownCandidates
                         .filterNot { it.equals(w, ignoreCase = true) }
                         .mapNotNull { lastRankedFeatures[it] }
-                    onlineRankerTrainer.adapt(positive, negatives)
+                    // Taps train at HALF the default rate: a tap is a weaker
+                    // signal than a fully typed word (endWord trains those at
+                    // full rate), and full-strength tap training fed the
+                    // self-reinforcement loop.
+                    onlineRankerTrainer.adapt(positive, negatives, learningRate = 0.015f)
                 }
                 if (calibratorLearningAllowed()) {
                     lastRawRankerScores[w]?.let { raw -> confidenceCalibrator.recordAcceptance(raw) }

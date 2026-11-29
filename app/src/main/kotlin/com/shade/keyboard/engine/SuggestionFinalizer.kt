@@ -29,7 +29,13 @@ object SuggestionFinalizer {
     ): List<String> {
         var shown: List<String> = when {
             grammarTop != null && !grammarTop.equals(prefix, ignoreCase = true) && !known ->
-                (listOf(grammarTop) + ranked + listOf(prefix)).distinct().take(3)
+                // Grammar fix first, but the typed word keeps its slot right behind it
+                // (same slot-0 guarantee as the branch below): with 2+ ranked
+                // candidates the old [grammarTop] + ranked + [prefix] cut to 3 dropped
+                // the user's own spelling entirely, leaving no way to keep it.
+                (listOf(grammarTop, prefix) + ranked.filter {
+                    !it.equals(prefix, ignoreCase = true) && !it.equals(grammarTop, ignoreCase = true)
+                }).distinct().take(3)
 
             !known && ranked.isNotEmpty() ->
                 // Typed word first (so it can be kept as-is), never repeated further on.
@@ -71,7 +77,8 @@ object SuggestionFinalizer {
      */
     fun mergeScoredWithScores(
         ranked: List<String>,
-        injections: List<Pair<Float, List<String>>>
+        injections: List<Pair<Float, List<String>>>,
+        rankedScores: Map<String, Float> = emptyMap()
     ): LinkedHashMap<String, Float> {
         // R6 — key by lowercase so "the"/"The"/"THE" share one slot; keep the
         // first-seen display casing. Best score wins; ties keep first-seen
@@ -85,7 +92,17 @@ object SuggestionFinalizer {
             val existing = scores[key]
             if (existing == null || score > existing) scores[key] = score
         }
-        ranked.forEachIndexed { index, word -> offer(word, 1f / (index + 1)) }
+        // Carry the learned ranker's real combined scores through the merge
+        // instead of flattening the ranked list to 1/(index+1). The learned
+        // scores decide which injections deserve to displace ML candidates —
+        // with positional priors, hand-set injection weights (0.5-0.9) beat
+        // ranked #2/#3 almost every time whatever the model thought. Words
+        // without a learned score (e.g. the non-learned fallback list) keep
+        // the positional prior.
+        ranked.forEachIndexed { index, word ->
+            val key = word.lowercase()
+            offer(word, rankedScores[key] ?: 1f / (index + 1))
+        }
         for ((weight, words) in injections) {
             if (weight <= 0f) continue
             words.forEachIndexed { index, word -> offer(word, weight / (index + 1)) }

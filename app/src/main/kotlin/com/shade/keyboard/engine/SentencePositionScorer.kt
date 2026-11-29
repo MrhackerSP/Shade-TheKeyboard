@@ -7,8 +7,10 @@ import android.content.SharedPreferences
  * #10 — Sentence-position scorer.
  *
  * Tracks acceptance rates by sentence position (start, middle, end) so we
- * can learn which suggestions work best where. Persists counts in
- * SharedPreferences so they survive across sessions.
+ * can learn which suggestions work best where.
+ *
+ * Counters live in memory, flushed by [StatsFlush] (30s timer) — the old
+ * per-call SharedPreferences writes landed on the word-commit path.
  *
  * Position is derived from the trailing context words. If the last word
  * ends with `.`, `!`, or `?` (or there is no context at all), we're at
@@ -22,6 +24,17 @@ class SentencePositionScorer(context: Context) {
 
     enum class Position { START, MIDDLE, END }
 
+    private val shown = HashMap<Position, Int>()
+    private val accepted = HashMap<Position, Int>()
+
+    init {
+        for (p in Position.entries) {
+            shown[p] = prefs.getInt(keyShown(p), 0)
+            accepted[p] = prefs.getInt(keyAccepted(p), 0)
+        }
+        StatsFlush.register { flush() }
+    }
+
     fun currentPosition(contextWords: List<String>): Position {
         if (contextWords.isEmpty()) return Position.START
         val last = contextWords.last()
@@ -31,23 +44,32 @@ class SentencePositionScorer(context: Context) {
         }
     }
 
+    @Synchronized
     fun recordAcceptance(position: Position) {
-        val shown = prefs.getInt(keyShown(position), 0)
-        if (shown == 0) return  // Don't pollute acceptance stats before any shown.
-        val accepted = prefs.getInt(keyAccepted(position), 0) + 1
-        prefs.edit().putInt(keyAccepted(position), accepted).apply()
+        if ((shown[position] ?: 0) == 0) return  // Don't pollute acceptance stats before any shown.
+        accepted[position] = (accepted[position] ?: 0) + 1
     }
 
+    @Synchronized
     fun recordShown(position: Position) {
-        val shown = prefs.getInt(keyShown(position), 0) + 1
-        prefs.edit().putInt(keyShown(position), shown).apply()
+        shown[position] = (shown[position] ?: 0) + 1
     }
 
+    @Synchronized
     fun acceptanceRate(position: Position): Float {
-        val shown = prefs.getInt(keyShown(position), 0)
-        if (shown == 0) return 0f
-        val accepted = prefs.getInt(keyAccepted(position), 0)
-        return (accepted.toFloat() / shown.toFloat()).coerceIn(0f, 1f)
+        val n = shown[position] ?: 0
+        if (n == 0) return 0f
+        return (((accepted[position] ?: 0).toFloat()) / n.toFloat()).coerceIn(0f, 1f)
+    }
+
+    @Synchronized
+    fun flush() {
+        val editor = prefs.edit()
+        for (p in Position.entries) {
+            editor.putInt(keyShown(p), shown[p] ?: 0)
+            editor.putInt(keyAccepted(p), accepted[p] ?: 0)
+        }
+        editor.apply()
     }
 
     private fun keyShown(p: Position) = "shown_${p.name}"

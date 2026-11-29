@@ -119,7 +119,8 @@ internal class ToolbarController(private val svc: ShadeService) {
             if (enabled.contains(id) == false) continue
             // The strip's right-edge voice button already shows the mic — don't
             // repeat it in the row. (Hidden button → voice returns to the row.)
-            if (id == "voice" && stripVoiceVisible()) continue
+            // With voice typing off the tool is dead everywhere, so hide it too.
+            if (id == "voice" && (stripVoiceVisible() || !prefs.getBoolean("voice_input", true))) continue
             if (id == "gif" && !gifAvailable()) continue
             val tv = ImageView(this).apply {
                 setImageResource(toolIcons[id] ?: R.drawable.ic_tb_settings)

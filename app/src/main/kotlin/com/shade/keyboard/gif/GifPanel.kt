@@ -347,13 +347,16 @@ class GifPanel(
         overlay.visibility = View.GONE
     }
 
-    /** Shows a message in place of the grid (null hides it). */
-    fun showStatus(message: String?) {
+    /** Shows a message in place of the grid (null hides it). [onClick] makes the status
+     *  tappable — e.g. the missing-API-key notice opens Settings. */
+    fun showStatus(message: String?, onClick: (() -> Unit)? = null) {
         consentBtn.visibility = View.GONE
+        status.setOnClickListener(null)
         if (message == null) {
             overlay.visibility = View.GONE
             return
         }
+        onClick?.let { status.setOnClickListener { it() } }
         status.text = message
         overlay.visibility = View.VISIBLE
     }

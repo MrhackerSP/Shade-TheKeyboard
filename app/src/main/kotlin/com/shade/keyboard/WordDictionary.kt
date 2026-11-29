@@ -932,6 +932,13 @@ class WordDictionary(private val ctx: Context) {
             ?.second ?: 0f
     }
 
+    /** Persistent (prev → word) co-occurrence count, 0 if unseen — personal
+     *  bigram evidence for the ranker features (x[47]), not session-scoped. */
+    fun persistentBigramCount(prev: String?, word: String): Int {
+        val model = bigramModel ?: return 0
+        return model.bigramCount(prev, word).toInt().coerceAtLeast(0)
+    }
+
     suspend fun suggestAsync(prefix: String, max: Int): List<String> =
         withContext(Dispatchers.Default) { suggest(prefix, max) }
 

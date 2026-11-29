@@ -22,6 +22,16 @@ class UserWordMemory(context: Context) {
 
     fun bump(word: String) = State.change(word) { (it + 1).coerceAtMost(200) }
 
+    /**
+     * Weighted bump for evidence that is weaker than actually typing the word.
+     * Tapping a suggestion used to call [bump] at full strength — the word then
+     * raised its own ranking features (x[46]) and reinforced itself every time
+     * it was picked. Fractional weights accumulate in [State] and credit a full
+     * +1 only once they sum to one (a tapped suggestion with weight 0.5 counts
+     * as half a typed word).
+     */
+    fun bump(word: String, weight: Float) = State.changeWeighted(word, weight)
+
     fun penalize(word: String) = State.change(word) { (it - 3).coerceAtLeast(-50) }
 
     /** Removes the word entirely from the learned memory ("Remove suggestion"). */
@@ -107,6 +117,31 @@ class UserWordMemory(context: Context) {
             synchronized(lock) {
                 val m = counts ?: return
                 m[w] = f(m[w] ?: 0)
+                if (m.size > MAX_ENTRIES) {
+                    val drop = m.entries.sortedBy { it.value }.take(m.size / 10).map { it.key }
+                    for (k in drop) m.remove(k)
+                }
+                dirty = true
+                version++
+            }
+            saver?.request()
+        }
+
+        /** Fractional residue per word so weak (sub-1.0) bumps eventually count. */
+        private val residues = HashMap<String, Float>()
+
+        fun changeWeighted(word: String, weight: Float) {
+            val w = norm(word)
+            if (!UserWordCodec.isValidWord(w)) return
+            if (weight <= 0f) return
+            synchronized(lock) {
+                val m = counts ?: return
+                val acc = (residues[w] ?: 0f) + weight
+                val step = acc.toInt()
+                if (step > 0) {
+                    m[w] = ((m[w] ?: 0) + step).coerceAtMost(200)
+                }
+                residues[w] = acc - step
                 if (m.size > MAX_ENTRIES) {
                     val drop = m.entries.sortedBy { it.value }.take(m.size / 10).map { it.key }
                     for (k in drop) m.remove(k)

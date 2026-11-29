@@ -273,6 +273,8 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
     internal val sentencePositionScorer by lazy { com.shade.keyboard.engine.SentencePositionScorer(this) }
     internal val rejectionTracker by lazy { com.shade.keyboard.engine.SuggestionRejectionTracker(this) }
     internal val acceptanceRateAdapter by lazy { com.shade.keyboard.engine.AcceptanceRateAdapter(this) }
+    // Learns per-source injection weights online from acceptance attribution.
+    internal val suggestionSourceWeights by lazy { com.shade.keyboard.engine.SuggestionSourceWeights(applicationContext) }
     internal val perAppVocabSnapshot by lazy { com.shade.keyboard.engine.PerAppVocabularySnapshot(appContextModel) }
     internal var typingInsightsOn = false
     private val rewriteManager: RewriteModelManager by lazy { RewriteModelManager(this) }
@@ -305,6 +307,19 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
     // read on Main. Never mutate a published map (copy-on-write only).
     @Volatile internal var lastRankedFeatures: Map<String, FloatArray> = emptyMap()
     @Volatile internal var lastRawRankerScores: Map<String, Float> = emptyMap()
+    // Combined learned scores from learnedRankCandidates (learned score × priors
+    // × boosts) keyed lowercase — carried into mergeScoredWithScores so the merge
+    // competes on real model output instead of 1/(index+1) positional priors.
+    @Volatile internal var lastLearnedScores: Map<String, Float> = emptyMap()
+    // Source attribution for the currently shown candidates (lowercased word →
+    // injection source, "ml" for the ranked list) — drives per-source acceptance
+    // learning in SuggestionSourceWeights.
+    @Volatile internal var lastShownSources: Map<String, String> = emptyMap()
+    // Per-episode impression state: the FINAL list shown before the word was
+    // committed. One impression per committed word (episode end) instead of the
+    // old per-keystroke list-change counting, which inflated "shown" ~20x.
+    @Volatile internal var episodeShownList: List<String> = emptyList()
+    @Volatile internal var episodeHasBar: Boolean = false
     @Volatile
     internal var lastShownCandidates: List<String> = emptyList()
     // §3c — when the current candidate list was rendered. The rejection gate
@@ -492,6 +507,10 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
     }
 
     override fun onDestroy() {
+        // In-memory learning counters (acceptance rate, calibrator buckets,
+        // sentence position, source weights) must reach disk before the process
+        // can die — the 30s StatsFlush timer is not enough here.
+        com.shade.keyboard.engine.StatsFlush.flushAll()
         // Press-effect engine must not outlive the service (back to no-op).
         PressEffectModule.onDestroy()
         // Wallpaper color listener (Material You) must not outlive the service.
@@ -1187,6 +1206,13 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
             }
             "key_height" -> prefsApplier.applyKeyHeight()
             "keyboard_offset_y" -> prefsApplier.applyKeyboardOffset()
+            "voice_input" -> {
+                // Toggling voice typing off mid-capture must tear the session down — the
+                // refreshStrip voice_input guard only hides the "Listening…" label; voiceMode
+                // and the recognizer have to stop too or a late result still inserts text.
+                if (voiceMode && !prefs.getBoolean("voice_input", true)) exitVoiceMode()
+                else toolbarC.refreshStrip() // mic visibility follows voice_input via stripVoiceVisible
+            }
             "strip_voice_button" -> toolbarC.refreshStrip()
             "toolbar_keys" -> { toolbarC.rebuildToolbar(); toolbarC.refreshStrip() }
             else -> prefsApplier.applyPrefs()
@@ -1990,8 +2016,11 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
         }
     }
 
-    /** Whether the strip's permanent voice button is shown (setting, default on). */
-    internal fun stripVoiceVisible(): Boolean = prefs.getBoolean("strip_voice_button", true)
+    /** Whether the strip's permanent voice button is shown. Both gates: the voice-input
+     *  feature toggle AND the strip-button setting — with voice typing off the mic is
+     *  dead (onTool("voice") returns early), so it must not show at all. */
+    internal fun stripVoiceVisible(): Boolean =
+        prefs.getBoolean("voice_input", true) && prefs.getBoolean("strip_voice_button", true)
 
     /** Applies the voice button's icon, tint and visibility. */
     internal fun refreshVoiceStripBtn() {
@@ -3262,20 +3291,40 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
                 if (shownLongEnough && accepted == null &&
                     rankerLearningAllowed() && personalLearningAllowed()
                 ) {
-                    val ignoredTop = lastShownCandidates.getOrNull(1)
-                    if (!ignoredTop.isNullOrEmpty() &&
-                        !ignoredTop.equals(finalWord, ignoreCase = true) &&
-                        ignoredTop != lastCorrectionEvent?.corrected
-                    ) {
-                        lastRankedFeatures[ignoredTop]?.let { negFeatures ->
+                    // Nothing was tapped: lightly down-weight the shown candidates
+                    // (was: only the center slot).
+                    val ignoredShown = lastShownCandidates.take(3).filter {
+                        !it.isNullOrEmpty() &&
+                            !it.equals(finalWord, ignoreCase = true) &&
+                            it != lastCorrectionEvent?.corrected
+                    }
+                    for (ignored in ignoredShown) {
+                        lastRankedFeatures[ignored]?.let { negFeatures ->
                             onlineRankerTrainer.adaptNegative(negFeatures)
                         }
                     }
                 }
             }
-            if (personalLearningAllowed()) {
-                val pos = sentencePositionScorer.currentPosition(contextWordsExcluding(finalWord))
-                sentencePositionScorer.recordShown(pos)
+            // Implicit feedback at episode end: one impression per committed word;
+            // a typed word that was in the shown list counts as an acceptance
+            // (the user chose to keep their own spelling from the bar).
+            val typedInShown = lastShownCandidates.any { it.equals(finalWord, ignoreCase = true) }
+            suggestPipeline.flushSuggestionEpisode(finalWord.takeIf { typedInShown }, viaTap = false)
+            if (typedInShown && personalLearningAllowed() && rankerLearningAllowed()) {
+                // Strongest positive signal: the user typed this word themselves
+                // and it was on the bar. Taps train at half rate (pickSuggestion);
+                // fully typed words earn the full rate.
+                lastRankedFeatures[finalWord]?.let { posFeatures ->
+                    val negatives = lastShownCandidates
+                        .filterNot { it.equals(finalWord, ignoreCase = true) }
+                        .mapNotNull { lastRankedFeatures[it] }
+                    onlineRankerTrainer.adapt(posFeatures, negatives)
+                }
+                if (calibratorLearningAllowed()) {
+                    lastRawRankerScores[finalWord]?.let { raw ->
+                        confidenceCalibrator.recordAcceptance(raw)
+                    }
+                }
             }
 
             if (learnOn && personalLearningAllowed() && canCompose) {
@@ -3304,7 +3353,9 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
      * only — the neural/system-spell fallbacks stay word-end-only.
      */
     internal fun barSpellFix(prefix: String, prev1: String?): String? {
-        if (prefix.length < 3 || prefix.length > 24) return null
+        // Length ≥ 2: two-letter slips (ot→to, fo→of) are the most common typos
+        // there are; the confidence machinery below still gates the fix quality.
+        if (prefix.length < 2 || prefix.length > 24) return null
         if (!prefix.all { it.isLetter() || it == '\'' || it == '-' }) return null
         if (dict.contains(prefix)) return null
         val rawTouches = currentTouchOffsets
