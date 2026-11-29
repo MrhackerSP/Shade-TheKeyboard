@@ -102,7 +102,7 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.ArrayDeque
 
-class ShadeService : InputMethodService(), KeyboardView.Listener {
+class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferences.OnSharedPreferenceChangeListener {
 
     internal enum class Mode { LETTERS, SYM1, SYM2, NUMPAD }
     internal enum class Panel { NONE, EMOJI, CLIP }
@@ -436,6 +436,10 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
     override fun onCreate() {
         super.onCreate()
         prefs = PreferenceManager.getDefaultSharedPreferences(this)
+        // Live pref updates: changes written while the keyboard is showing (settings
+        // toggles, resize handle, in-IME dialogs) apply immediately — see
+        // applyLivePref — instead of only landing on the next input start.
+        prefs.registerOnSharedPreferenceChangeListener(this)
         PrefsMigration.run(prefs)
         // Press-effect engine (vibration + key press sound). Installs
         // the global PressEffectPlayer before any keyboard view can be built.
@@ -498,6 +502,7 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
             wallpaperListener = null
         }
         try { cm.removePrimaryClipChangedListener(clipListener) } catch (e: Exception) { Log.w("ShadeService", "Failed to unregister clipboard listener", e) }
+        try { prefs.unregisterOnSharedPreferenceChangeListener(this) } catch (e: Exception) { Log.w("ShadeService", "Failed to unregister prefs listener", e) }
         dict.shutdown() // flushes learned words + n-grams on a background thread
         SystemSpell.close() // close the system spell checker session
         try { neuralSpell?.close() } catch (t: Throwable) { Log.w("ShadeService", "Failed to close neural spell checker", t) }
@@ -690,8 +695,11 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
             addView(toggle, LinearLayout.LayoutParams(dp(40f).toInt(), MATCH))
             addView(frame, LinearLayout.LayoutParams(0, MATCH, 1f))
             // Permanent voice button on the right edge (visibility follows the
-            // strip_voice_button setting — see refreshStrip).
-            addView(stripVoiceBtn, LinearLayout.LayoutParams(dp(40f).toInt(), MATCH))
+            // strip_voice_button setting — see refreshStrip). WRAP width, exactly like the
+            // toolbar's icon buttons: the fixed 40dp cell used to leave only 16dp under the
+            // 24dp padding for the glyph, so CENTER_INSIDE shrank the mic below the size of
+            // every other icon on the keyboard.
+            addView(stripVoiceBtn, LinearLayout.LayoutParams(WRAP, MATCH))
         }
 
         emoji = EmojiPanel(
@@ -1145,6 +1153,45 @@ class ShadeService : InputMethodService(), KeyboardView.Listener {
     }
 
     // ------------------------------------------------------------------ prefs / theme
+
+    override fun onSharedPreferenceChanged(sh: SharedPreferences?, key: String?) {
+        val k = key ?: return
+        // The listener fires on the WRITER's thread (the learning system and the asset
+        // loaders write prefs in the background), and every applier below touches views —
+        // hop to main unconditionally.
+        mainHandler.post { applyLivePref(k) }
+    }
+
+    /**
+     * Live-applies one pref change to the visible keyboard. The old behavior only read
+     * prefs at input start, so toggles made while the keyboard was alive (number row,
+     * layout, theme, key height…) sat invisible until the IME closed and reopened.
+     * Layout-shaping keys use the cheap targeted appliers — the same live pattern the
+     * resize handle already uses, because the full applyPrefs() reloads locale assets —
+     * and everything else falls back to the full pass, which is exactly what runs at
+     * input start and is safe to re-run.
+     */
+    private fun applyLivePref(key: String) {
+        if (!rootReady() || !kbReady()) return
+        when (key) {
+            "number_row" -> {
+                numberRow = prefs.getBoolean("number_row", false)
+                if (mode == Mode.LETTERS) applyMode(mode, force = true)
+                // The content-height factor differs with the number row (4.7 vs 4 rows).
+                prefsApplier.applyKeyHeight()
+            }
+            "layout", "custom_layout" -> {
+                if (key == "layout") layoutName = prefs.getString("layout", "qwerty") ?: "qwerty"
+                applyMode(mode, force = true)
+                prefsApplier.applyKeyHeight()
+            }
+            "key_height" -> prefsApplier.applyKeyHeight()
+            "keyboard_offset_y" -> prefsApplier.applyKeyboardOffset()
+            "strip_voice_button" -> toolbarC.refreshStrip()
+            "toolbar_keys" -> { toolbarC.rebuildToolbar(); toolbarC.refreshStrip() }
+            else -> prefsApplier.applyPrefs()
+        }
+    }
 
 
     // ------------------------------------------------------------------ mode switching

@@ -174,9 +174,12 @@ internal class ToolbarController(private val svc: ShadeService) {
             return
         }
 
-        if (voiceMode) {
+        if (voiceMode && prefs.getBoolean("voice_input", true)) {
             // Voice capture strip: "Listening…" replaces the suggestions and the
             // toolbar toggle becomes a back arrow (exit = arrow, mic, or any key).
+            // The voice_input check covers the case of the feature being switched off
+            // in Settings mid-capture: the strip falls back to the normal view instead
+            // of showing a dead "Listening…" with no mic behind it.
             slotFrame.visibility = View.GONE
             toolScroll.visibility = View.GONE
             autofillScroll.visibility = View.GONE
@@ -187,6 +190,12 @@ internal class ToolbarController(private val svc: ShadeService) {
             strip.visibility = View.VISIBLE
             return
         }
+
+        // Normal strip. The voice label is a MATCH×MATCH sibling of the suggestion
+        // views in the same FrameLayout, so it must be hidden here — every voice exit
+        // path lands in this branch, and a label left visible kept drawing over the
+        // suggestions after voice input was quit.
+        voiceStripLabel.visibility = View.GONE
 
         val suggestionsActive = suggestionsOn && suggestionsAllowed
         val showTools = toolbarOpen || (suggestionsActive == false)
