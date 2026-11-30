@@ -338,7 +338,9 @@ class WordDictionary(private val ctx: Context) {
     @Synchronized
     fun contains(word: String): Boolean {
         val w = word.lowercase()
-        if (user.containsKey(w) || words.containsKey(w)) return true
+        // A learned word only counts once it has been typed more than once
+        // (see LearnedWordPolicy): one stray typo must not become "known".
+        if (LearnedWordPolicy.isKnown(user[w]) || words.containsKey(w)) return true
         // Feature 4: check rare word forms (stops "happier" → "happen" correction)
         if (rareWords?.contains(w) == true) return true
         // Personal Dictionary: check Android's built-in user dictionary
@@ -451,15 +453,17 @@ class WordDictionary(private val ctx: Context) {
         val userFreq = synchronized(this) {
             userBucket.orEmpty().mapNotNull { cand -> user[cand]?.let { cand to it } }.toMap()
         }
-        var found = 0
+        // Score EVERY matching learned word, then keep the best 6. The old loop stopped at
+        // the first 6 matches in bucket order (learn order), so with many learned words
+        // sharing a 2-letter prefix the best-scored ones could be cut before scoring.
         userBucket?.let { bucket ->
-            for (cand in bucket) {
-                if (!cand.startsWith(p)) continue
-                val us = userFreq[cand] ?: continue
-                val sc = 16f + kotlin.math.ln(us + 1f) - 0.3f * (cand.length - p.length)
-                scored[cand] = maxOf(scored[cand] ?: -1000f, sc)
-                if (++found >= 6) break
-            }
+            bucket.asSequence()
+                .filter { it.startsWith(p) }
+                .mapNotNull { cand -> userFreq[cand]?.takeIf { LearnedWordPolicy.isKnown(it) }?.let { cand to it } }
+                .map { (cand, us) -> cand to (16f + kotlin.math.ln(us + 1f) - 0.3f * (cand.length - p.length)) }
+                .sortedByDescending { it.second }
+                .take(6)
+                .forEach { (cand, sc) -> scored[cand] = maxOf(scored[cand] ?: -1000f, sc) }
         }
 
         var completions = 0
@@ -653,12 +657,13 @@ class WordDictionary(private val ctx: Context) {
                 var bestRank = -1
                 var bestTouchSum = 0f
                 var bestTouchDiff = 0
+                val dp = Array(24) { FloatArray(24) }   // reused: editCost() fully rewrites what it reads
                 for (idx in candidates) {
                     val cand = ss.wordAt(idx)
                     if (cand == w) continue
                     if (cand.length !in (w.length - 2)..(w.length + 2)) continue
                     val freq = words[cand] ?: continue
-                    val editCost = editCost(w, cand, Array(24) { FloatArray(24) })
+                    val editCost = editCost(w, cand, dp)
                     var score = kotlin.math.ln(freq.toDouble()).toFloat() - 3f * editCost
 
                     // Touch geometry bonus: if we know where the finger was,

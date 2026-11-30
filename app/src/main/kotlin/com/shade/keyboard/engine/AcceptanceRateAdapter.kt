@@ -63,6 +63,13 @@ class AcceptanceRateAdapter(context: Context) {
             .apply()
     }
 
+    /** Re-reads the persisted counters (after a backup restore replaced the prefs file). */
+    @Synchronized
+    fun reload() {
+        shown = prefs.getInt(KEY_SHOWN, 0)
+        accepted = prefs.getInt(KEY_ACCEPTED, 0)
+    }
+
     @Synchronized
     fun reset() {
         shown = 0

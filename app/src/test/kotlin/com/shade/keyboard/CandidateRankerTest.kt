@@ -44,6 +44,30 @@ class CandidateRankerTest {
     }
 
     @Test
+    fun heuristicAgreementOutranksASingleSourceMention() {
+        // "b" is proposed by three heuristic tables (0.6 each), "a" by one (0.7). With max() the
+        // lone stronger entry won; independent agreement is better evidence than one mention.
+        val out = CandidateRanker.mergeNextWordScored(
+            neural = emptyList(),
+            heuristics = listOf("c" to 1f, "a" to 0.7f, "b" to 0.6f, "b" to 0.6f, "b" to 0.6f),
+            limit = 3
+        )
+        assertEquals(listOf("c", "b", "a"), out)
+    }
+
+    @Test
+    fun neuralProbabilitiesDecideBetweenCloseRanks() {
+        // The pipeline now passes real probabilities instead of 1, 1/2, 1/4 by position: a
+        // near-tie must stay a near-tie so the dictionary/heuristic evidence can break it.
+        val out = CandidateRanker.mergeNextWordScored(
+            neural = listOf("x" to 0.101f, "y" to 0.100f),
+            dictionary = listOf("y" to 1f),
+            limit = 2
+        )
+        assertEquals("y", out.first())
+    }
+
+    @Test
     fun nonFiniteScoresDoNotBreakRanking() {
         val out = CandidateRanker.mergeNextWordScored(
             neural = listOf("x" to Float.NaN, "y" to Float.POSITIVE_INFINITY),

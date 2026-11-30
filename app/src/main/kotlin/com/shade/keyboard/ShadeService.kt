@@ -270,11 +270,14 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
     private val touchBiasModel: TouchBiasModel by lazy { LiveStores.get { TouchBiasModel(applicationContext) } }
     private val correctionMemory by lazy { LiveStores.get { com.shade.keyboard.engine.CorrectionMemory(applicationContext) } }
     internal val sessionBigramBoost by lazy { com.shade.keyboard.engine.SessionBigramBoost() }
-    internal val sentencePositionScorer by lazy { com.shade.keyboard.engine.SentencePositionScorer(this) }
+    // The three counter stores below register a periodic flush in StatsFlush. Per-service
+    // instances meant every IME restart added another registered copy that kept writing its own
+    // stale counters over the live one; LiveStores gives one shared instance (like the others).
+    internal val sentencePositionScorer by lazy { LiveStores.get { com.shade.keyboard.engine.SentencePositionScorer(applicationContext) } }
     internal val rejectionTracker by lazy { com.shade.keyboard.engine.SuggestionRejectionTracker(this) }
-    internal val acceptanceRateAdapter by lazy { com.shade.keyboard.engine.AcceptanceRateAdapter(this) }
+    internal val acceptanceRateAdapter by lazy { LiveStores.get { com.shade.keyboard.engine.AcceptanceRateAdapter(applicationContext) } }
     // Learns per-source injection weights online from acceptance attribution.
-    internal val suggestionSourceWeights by lazy { com.shade.keyboard.engine.SuggestionSourceWeights(applicationContext) }
+    internal val suggestionSourceWeights by lazy { LiveStores.get { com.shade.keyboard.engine.SuggestionSourceWeights(applicationContext) } }
     internal val perAppVocabSnapshot by lazy { com.shade.keyboard.engine.PerAppVocabularySnapshot(appContextModel) }
     internal var typingInsightsOn = false
     private val rewriteManager: RewriteModelManager by lazy { RewriteModelManager(this) }
@@ -3067,7 +3070,7 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
         if (composing.isNotEmpty()) {
             val originalWord = composing.toString()
             var w = originalWord
-            val prevWords = contextWordsExcluding(originalWord)
+            val prevWords = contextWordsExcluding(originalWord, sentenceBounded = true)
             val prev1 = prevWords.lastOrNull()
             val prev2 = prevWords.dropLast(1).lastOrNull()
 
@@ -3764,23 +3767,17 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
     }
 
 
-    internal fun contextWordsExcluding(typedWord: String): List<String> {
+    /**
+     * Lower-cased words before the cursor. [sentenceBounded] cuts the list at the last sentence
+     * boundary (see [SentenceContext]): use it wherever the words feed LEARNING or a "previous
+     * word" model, so a bigram never spans a full stop.
+     */
+    internal fun contextWordsExcluding(typedWord: String, sentenceBounded: Boolean = false): List<String> {
         val raw = currentInputConnection
             ?.getTextBeforeCursor(400, 0)
             ?.toString()
             ?: ""
-        val context = if (
-            typedWord.isNotEmpty() &&
-            raw.endsWith(typedWord, ignoreCase = true)
-        ) {
-            raw.dropLast(typedWord.length)
-        } else {
-            raw
-        }
-        return Regex("[\\p{L}\\p{M}\\p{N}'_-]+")
-            .findAll(context)
-            .map { it.value.lowercase() }
-            .toList()
+        return SentenceContext.words(raw, typedWord, sentenceBounded)
     }
 
     private fun loadContextEncoderVocab(): Map<String, Int> =

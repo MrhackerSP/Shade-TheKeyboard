@@ -60,35 +60,7 @@ class ConfidenceCalibrator(context: Context) {
      * (α=2, β=4, mean 0.33) keeps empty/sparse buckets near a sensible prior
      * instead of the hard 0.5 fallback that made the curve non-monotonic.
      */
-    private fun isotonicRates(): FloatArray {
-        val blockVal = ArrayList<Float>(BUCKET_COUNT)
-        val blockW = ArrayList<Float>(BUCKET_COUNT)
-        val blockLen = ArrayList<Int>(BUCKET_COUNT)
-        for (b in 0 until BUCKET_COUNT) {
-            val mass = shown[b] + PRIOR_ALPHA + PRIOR_BETA
-            blockVal.add((accepted[b] + PRIOR_ALPHA) / mass)
-            blockW.add(mass)
-            blockLen.add(1)
-            while (blockVal.size >= 2 && blockVal[blockVal.size - 2] > blockVal[blockVal.size - 1]) {
-                val v2 = blockVal.removeAt(blockVal.size - 1)
-                val w2 = blockW.removeAt(blockVal.size - 1)
-                val l2 = blockLen.removeAt(blockVal.size - 1)
-                val v1 = blockVal.removeAt(blockVal.size - 1)
-                val w1 = blockW.removeAt(blockVal.size - 1)
-                val l1 = blockLen.removeAt(blockVal.size - 1)
-                val tw = w1 + w2
-                blockVal.add((v1 * w1 + v2 * w2) / tw)
-                blockW.add(tw)
-                blockLen.add(l1 + l2)
-            }
-        }
-        val out = FloatArray(BUCKET_COUNT)
-        var i = 0
-        for (k in blockVal.indices) {
-            repeat(blockLen[k]) { out[i++] = blockVal[k] }
-        }
-        return out
-    }
+    private fun isotonicRates(): FloatArray = pavaRates(shown, accepted)
 
     private fun bucket(raw: Float): Int {
         val sig = sigmoid(raw)
@@ -114,6 +86,15 @@ class ConfidenceCalibrator(context: Context) {
         }
     }
 
+    /** Re-reads the persisted counters (after a backup restore replaced the prefs file). */
+    @Synchronized
+    fun reload() {
+        for (b in 0 until BUCKET_COUNT) {
+            shown[b] = prefs.getInt(shownKey(b), 0)
+            accepted[b] = prefs.getInt(acceptedKey(b), 0)
+        }
+    }
+
     @Synchronized
     fun clear() {
         shown.fill(0)
@@ -122,6 +103,35 @@ class ConfidenceCalibrator(context: Context) {
     }
 
     companion object {
+        /**
+         * Beta-smoothed per-bucket rates pooled to be non-decreasing (pool-adjacent-violators).
+         *
+         * The earlier inline version kept value / weight / length in three parallel lists and
+         * removed from the weight and length lists with `blockVal.size - 1` AFTER shrinking
+         * blockVal, so it pooled with the wrong blocks' weights (up to ~0.3 error in a bucket).
+         * One block type keeps the three fields together.
+         */
+        internal fun pavaRates(shown: IntArray, accepted: IntArray): FloatArray {
+            class Block(var value: Float, var weight: Float, var len: Int)
+            val blocks = ArrayList<Block>(shown.size)
+            for (b in shown.indices) {
+                val mass = shown[b] + PRIOR_ALPHA + PRIOR_BETA
+                blocks.add(Block((accepted[b] + PRIOR_ALPHA) / mass, mass, 1))
+                while (blocks.size >= 2 && blocks[blocks.size - 2].value > blocks[blocks.size - 1].value) {
+                    val hi = blocks.removeAt(blocks.size - 1)
+                    val lo = blocks[blocks.size - 1]
+                    val w = lo.weight + hi.weight
+                    lo.value = (lo.value * lo.weight + hi.value * hi.weight) / w
+                    lo.weight = w
+                    lo.len += hi.len
+                }
+            }
+            val out = FloatArray(shown.size)
+            var i = 0
+            for (blk in blocks) repeat(blk.len) { out[i++] = blk.value }
+            return out
+        }
+
         private const val TAG = "ConfidenceCalibrator"
         private const val BUCKET_COUNT = 20
         private const val PRIOR_ALPHA = 2f

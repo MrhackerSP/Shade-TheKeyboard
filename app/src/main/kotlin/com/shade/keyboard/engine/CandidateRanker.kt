@@ -14,16 +14,28 @@ object CandidateRanker {
     ): List<String> {
         if (limit <= 0) return emptyList()
 
-        fun normalized(values: List<Pair<String, Float>>): Map<String, Float> {
+        // [agreement] = true combines duplicate entries of one word as independent evidence
+        // (noisy-OR: 1 - prod(1 - s)); false keeps the strongest single entry. The heuristic
+        // pool is a concatenation of several tables (phrase, trigram, grammar, ...): a word
+        // that three of them propose is a better bet than one only a single table proposes,
+        // but taking the max made the two indistinguishable.
+        fun normalized(values: List<Pair<String, Float>>, agreement: Boolean = false): Map<String, Float> {
             val finite = values.filter { it.first.isNotBlank() && it.second.isFinite() }
             val maxScore = finite.maxOfOrNull { it.second } ?: return emptyMap()
             if (maxScore <= 0f) return emptyMap()
             return finite.groupBy { it.first.trim().lowercase() }
-                .mapValues { (_, entries) -> (entries.maxOf { it.second } / maxScore).coerceIn(0f, 1f) }
+                .mapValues { (_, entries) ->
+                    val scaled = entries.map { (it.second / maxScore).coerceIn(0f, 1f) }
+                    if (agreement) {
+                        (1f - scaled.fold(1f) { acc, v -> acc * (1f - v) }).coerceIn(0f, 1f)
+                    } else {
+                        scaled.max()
+                    }
+                }
         }
 
         val neuralScores = normalized(neural)
-        val heuristicScores = normalized(heuristics)
+        val heuristicScores = normalized(heuristics, agreement = true)
         val dictionaryScores = normalized(dictionary)
         val displayWords = LinkedHashMap<String, String>()
         for ((word, _) in neural + heuristics + dictionary) {

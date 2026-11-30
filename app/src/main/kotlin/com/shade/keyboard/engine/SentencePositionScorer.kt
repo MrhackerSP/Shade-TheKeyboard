@@ -63,6 +63,24 @@ class SentencePositionScorer(context: Context) {
     }
 
     @Synchronized
+    fun clear() {
+        for (p in Position.entries) {
+            shown[p] = 0
+            accepted[p] = 0
+        }
+        prefs.edit().clear().apply()
+    }
+
+    /** Re-reads the persisted counters (after a backup restore replaced the prefs file). */
+    @Synchronized
+    fun reload() {
+        for (p in Position.entries) {
+            shown[p] = prefs.getInt(keyShown(p), 0)
+            accepted[p] = prefs.getInt(keyAccepted(p), 0)
+        }
+    }
+
+    @Synchronized
     fun flush() {
         val editor = prefs.edit()
         for (p in Position.entries) {

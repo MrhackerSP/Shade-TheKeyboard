@@ -17,8 +17,15 @@ class NeuralPredictionEngine private constructor(
     // The exported model's input shape is authoritative. This cap only bounds
     // the real tokens prepared before the predictor pads/truncates to that shape.
     private val contextSize = 128
-    private var lastContextIds: IntArray? = null
-    private var lastLogits: FloatArray? = null
+    // Small LRU of recent contexts -> logits. The old one-entry cache was thrashed by
+    // predictNextBeam(), which evaluates 3 extended contexts per call: the last beam overwrote
+    // the entry, so the very next keystroke (same base context as the call before the beam)
+    // missed and paid for another full model run. Guarded by the engine monitor (every caller
+    // is @Synchronized).
+    private val logitsCache = object : LinkedHashMap<String, FloatArray>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray>?): Boolean =
+            size > LOGITS_CACHE_SIZE
+    }
 
     private fun trimmedContext(beforeCursor: String): String =
         CrossSentenceContext.truncateAtSentenceBoundary(beforeCursor)
@@ -34,16 +41,8 @@ class NeuralPredictionEngine private constructor(
         return try {
             val tokens = vocabulary.tokenize(trimmedContext(beforeCursor))
             val contextIds = vocabulary.encode(tokens, contextSize)
-            val cachedIds = lastContextIds
-            val cachedLogits = lastLogits
-            if (cachedIds != null && cachedIds.contentEquals(contextIds) && cachedLogits != null) {
-                cachedLogits
-            } else {
-                val logits = predictor.predictLogits(contextIds)
-                lastContextIds = contextIds
-                lastLogits = logits
-                logits
-            }
+            val key = contextIds.joinToString(",")
+            logitsCache[key] ?: predictor.predictLogits(contextIds).also { logitsCache[key] = it }
         } catch (t: Throwable) {
             Log.w(TAG, "Neural prediction failed", t)
             null
@@ -151,13 +150,13 @@ class NeuralPredictionEngine private constructor(
 
     @Synchronized
     override fun close() {
-        lastContextIds = null
-        lastLogits = null
+        logitsCache.clear()
         predictor.close()
     }
 
     companion object {
         private const val TAG = "NeuralPredictionEngine"
+        private const val LOGITS_CACHE_SIZE = 6
 
         private fun normalizeLanguageTag(languageTag: String): String {
             val lower = languageTag.lowercase()

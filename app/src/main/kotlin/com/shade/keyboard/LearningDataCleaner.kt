@@ -2,12 +2,15 @@ package com.shade.keyboard
 
 import android.content.Context
 import com.shade.keyboard.analytics.TouchBiasModel
+import com.shade.keyboard.engine.AcceptanceRateAdapter
 import com.shade.keyboard.engine.AdaptiveWordMemory
 import com.shade.keyboard.engine.AppContextModel
 import com.shade.keyboard.engine.AutocorrectSuppressor
 import com.shade.keyboard.engine.ConfidenceCalibrator
 import com.shade.keyboard.engine.CorrectionMemory
 import com.shade.keyboard.engine.OnlineRankerTrainer
+import com.shade.keyboard.engine.SentencePositionScorer
+import com.shade.keyboard.engine.SuggestionSourceWeights
 import com.shade.keyboard.engine.UserWordMemory
 
 object LearningDataCleaner {
@@ -30,6 +33,11 @@ object LearningDataCleaner {
         LiveStores.get { CorrectionMemory(ctx.applicationContext) }.clear()
         LiveStores.get { OnlineRankerTrainer(ctx.applicationContext) }.clear()
         LiveStores.get { TouchBiasModel(ctx.applicationContext) }.clear()
+        // Behavioural counters learned from the user's taps: "Clear learned data" used to leave
+        // these (and the learning-rate multiplier derived from them) untouched.
+        LiveStores.get { AcceptanceRateAdapter(ctx.applicationContext) }.reset()
+        LiveStores.get { SuggestionSourceWeights(ctx.applicationContext) }.clear()
+        LiveStores.get { SentencePositionScorer(ctx.applicationContext) }.clear()
         UserWordMemory(ctx).clear()
 
         // The service's live WordDictionary + BigramModel hold their data in memory
@@ -77,8 +85,15 @@ object LearningDataCleaner {
         LiveStores.get { OnlineRankerTrainer(ctx.applicationContext) }.reload()
         LiveStores.get { TouchBiasModel(ctx.applicationContext) }.reload()
         UserWordMemory(ctx).reload()
-        // ConfidenceCalibrator reads SharedPreferences on every call (no cache)
-        // and picks up restored data on its own.
+        // The counter stores keep their numbers in memory and flush them on a timer
+        // (StatsFlush). Without reloading, the next flush wrote the stale in-memory counts back
+        // over whatever the restore had just put on disk. (This comment used to claim the
+        // calibrator re-reads SharedPreferences on every call — true before the StatsFlush
+        // refactor, false since.)
+        LiveStores.get { ConfidenceCalibrator(ctx.applicationContext) }.reload()
+        LiveStores.get { AcceptanceRateAdapter(ctx.applicationContext) }.reload()
+        LiveStores.get { SuggestionSourceWeights(ctx.applicationContext) }.reload()
+        LiveStores.get { SentencePositionScorer(ctx.applicationContext) }.reload()
         // The service's learned-word map must re-read the restored file even if it
         // still holds unsaved pre-restore changes — the restore is the truth.
         WordDictionary.live?.reloadUserForce()

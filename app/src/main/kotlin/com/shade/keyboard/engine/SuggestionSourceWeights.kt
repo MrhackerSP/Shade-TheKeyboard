@@ -45,21 +45,34 @@ class SuggestionSourceWeights(context: Context) {
     }
 
     /**
-     * Prior multiplier for [source] in roughly [0.7, 1.3]: the ratio of the
-     * source's Beta-smoothed acceptance rate to the global one. Sources with
-     * no history get exactly 1.0 — the hand-set prior stands until evidence
-     * accumulates.
+     * Prior multiplier for [source] in [0.7, 1.3]: the source's acceptance rate relative to
+     * the global one, with the source's rate SHRUNK TOWARD the global rate by [SHRINK_K]
+     * pseudo-impressions (empirical Bayes). A source with little data therefore stays near 1.0
+     * and only a source with real evidence moves.
+     *
+     * The previous version smoothed with a fixed Beta(1, 2) prior (mean 0.33) while real
+     * acceptance per shown candidate is roughly 0.05-0.15, and gated on `source + GLOBAL`
+     * impressions instead of the source's own. Result: once ~40 candidates had been shown,
+     * every rarely-shown source (emoji, time, numbers...) scored "3x better than average"
+     * and was clamped to the maximum x1.3 boost — the opposite of "no history = exactly 1.0".
      */
     @Synchronized
     fun multiplier(source: String): Float {
+        val globalShown = shown[GLOBAL] ?: 0
         val srcShown = shown[source] ?: 0
-        if (srcShown + (shown[GLOBAL] ?: 0) < MIN_SAMPLES) return 1f
-        val srcRate = (accepted[source] ?: 0) + ALPHA
-        val srcDen = srcShown + ALPHA + BETA
-        val gRate = (accepted[GLOBAL] ?: 0) + ALPHA
-        val gDen = (shown[GLOBAL] ?: 0) + ALPHA + BETA
-        if (srcDen <= 0f || gDen <= 0f || gRate <= 0f) return 1f
-        return ((srcRate / srcDen) / (gRate / gDen)).coerceIn(0.7f, 1.3f)
+        if (globalShown < MIN_GLOBAL_SAMPLES || srcShown < MIN_SOURCE_SAMPLES) return 1f
+        val globalRate = ((accepted[GLOBAL] ?: 0) + 1f) / (globalShown + 2f)
+        if (globalRate <= 0f) return 1f
+        val srcRate = ((accepted[source] ?: 0) + SHRINK_K * globalRate) / (srcShown + SHRINK_K)
+        return (srcRate / globalRate).coerceIn(0.7f, 1.3f)
+    }
+
+    /** Re-reads the persisted counters (after a backup restore replaced the prefs file). */
+    @Synchronized
+    fun reload() {
+        shown.clear()
+        accepted.clear()
+        load()
     }
 
     @Synchronized
@@ -95,8 +108,8 @@ class SuggestionSourceWeights(context: Context) {
         private const val KEY_SHOWN = "shown_"
         private const val KEY_ACCEPTED = "accepted_"
         private const val GLOBAL = "__global__"
-        private const val ALPHA = 1f
-        private const val BETA = 2f
-        private const val MIN_SAMPLES = 40
+        private const val SHRINK_K = 30f
+        private const val MIN_GLOBAL_SAMPLES = 40
+        private const val MIN_SOURCE_SAMPLES = 20
     }
 }

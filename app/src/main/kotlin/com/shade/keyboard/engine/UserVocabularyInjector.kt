@@ -19,6 +19,9 @@ object UserVocabularyInjector {
     ): List<Pair<String, Float>> {
         if (limit <= 0) return emptyList()
         val merged = LinkedHashMap<String, Float>()
+        val neuralScale = neuralPredictions
+            .maxOfOrNull { it.second.takeIf { v -> v.isFinite() } ?: 0f }
+            ?.takeIf { it > 0f } ?: 1f
 
         // Seed with neural predictions.
         for ((word, score) in neuralPredictions) {
@@ -31,8 +34,12 @@ object UserVocabularyInjector {
             if (word.isEmpty()) continue
             val w = word.lowercase()
             if (prefix.isNotEmpty() && !w.startsWith(prefix.lowercase(), ignoreCase = true)) continue
-            // User-score is in [0, 1]; map it to the same range as neural scores.
-            val boost = userScore.coerceIn(0f, 1f) * 0.7f
+            // User-score is in [0, 1]. The boost must live on the NEURAL scale: these are softmax
+            // probabilities (the top word is often 0.05-0.4), so the old flat +0.7 put every
+            // learned word that matched the prefix above every contextual prediction, whatever
+            // the context. Scaling by the best neural probability lets a heavily used word
+            // gain up to half of the leader's score — a strong prior, not an override.
+            val boost = userScore.coerceIn(0f, 1f) * USER_BOOST_FRACTION * neuralScale
             val existing = merged[w] ?: 0f
             merged[w] = existing + boost
         }
@@ -42,4 +49,7 @@ object UserVocabularyInjector {
             .take(limit)
             .map { it.key to it.value }
     }
+
+    /** Max extra score a fully-trusted learned word gets, as a fraction of the top neural score. */
+    private const val USER_BOOST_FRACTION = 0.5f
 }

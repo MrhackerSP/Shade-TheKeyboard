@@ -183,16 +183,17 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
                 delay(ShadeService.SUGGEST_DEBOUNCE_MS)
                 if (!isActive) return@launch
                 suggestJob = scope.launch(Dispatchers.Default) {
+                    // Keep the model's probabilities: the merge below used to re-score this list by
+                    // position (1, 1/2, 1/4...), so a 0.8 top word and a flat 0.12/0.11/0.10 tie
+                    // looked identical and the neural weight (0.65) was spent on rank alone.
                     val neuralNext = withContext(Dispatchers.Default) {
                         if (phraseSuggestionsOn) {
                             (neural as? NeuralPredictionEngine)
                                 ?.predictNextBeam(context, null, 8)
-                                ?.map { it.first }
                                 .orEmpty()
                         } else {
                             neural
                                 ?.predictNext(context, null, 6)
-                                ?.map { it.first }
                                 .orEmpty()
                         }
                     }
@@ -207,14 +208,10 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
                     // vocabulary and the user's learned words — this path had no
                     // personalization at all before.
                     val personalNext = (
-                        perAppVocabSnapshot.topWords().take(3) +
-                            userWordMemory.snapshot().entries
-                                .sortedByDescending { it.value }
-                                .take(3)
-                                .map { it.key }
+                        perAppVocabSnapshot.topWords().take(3) + userWordMemory.topWords(3)
                         ).distinct()
                     val merged = CandidateRanker.mergeNextWordScored(
-                        neural = CandidateRanker.scoredByPosition(neuralNext),
+                        neural = neuralNext,
                         heuristics = CandidateRanker.scoredByPosition(smartNext) +
                             CandidateRanker.scoredByPosition(trigramNext) +
                             CandidateRanker.scoredByPosition(grammarNext) +
@@ -291,8 +288,7 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
                     neural?.predictNext(neuralCtx, effectivePrefix, 24).orEmpty()
                 }
                 val neuralPrefixCandidates = if (effectivePrefix.isNotEmpty() && personalLearningAllowed()) {
-                    val userWords = userWordMemory.snapshot()
-                        .filterKeys { it.startsWith(effectivePrefix, ignoreCase = true) }
+                    val userWords = userWordMemory.scoresWithPrefix(effectivePrefix, 24)
                     com.shade.keyboard.engine.UserVocabularyInjector.inject(
                         rawPredictions, userWords, effectivePrefix, 24
                     ).map { it.first }
@@ -673,19 +669,22 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
             suggestionSourceWeights.recordAccepted(lastShownSources[it.lowercase()] ?: "ml")
         }
         sentencePositionScorer.recordShown(
-            sentencePositionScorer.currentPosition(contextWordsExcluding(acceptedWord.orEmpty()))
+            sentencePositionScorer.currentPosition(contextWordsExcluding(acceptedWord.orEmpty(), sentenceBounded = true))
         )
     }}
 
     internal fun pickSuggestion(i: Int) { with(svc) {
         val w = candidates.getOrNull(i) ?: return
         if (w.isEmpty()) return
+        // No connection = nothing will be inserted: bail BEFORE counting the tap as an
+        // acceptance and training every learner on text that never reached the field.
+        val ic = currentInputConnection ?: return
         val shown = shownWords.getOrNull(i)?.takeIf { it.isNotEmpty() } ?: w
         val wasClipboardChip = lastClipText != null && w == lastClipText
         if (wasClipboardChip) lastClipText = null
         if (insightsAllowed()) typingStatsStore.recordSuggestionAccepted()
         val typed = composing.toString().ifEmpty { currentTypedWordFromField() }
-        val prevWords = contextWordsExcluding(typed)
+        val prevWords = contextWordsExcluding(typed, sentenceBounded = true)
         val prev1 = prevWords.lastOrNull()
         val prev2 = prevWords.dropLast(1).lastOrNull()
         val learnable = isLearnableWord(w) && !wasClipboardChip
@@ -729,7 +728,6 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
                 }
             }
         }
-        val ic = currentInputConnection ?: return
         clearUndo()
         clearCorrectionEvent()
         val spaceAppended = shown.isNotEmpty() && shown[0].isLetter()

@@ -63,6 +63,20 @@ class UserWordMemory(context: Context) {
      */
     fun snapshot(): Map<String, Float> = State.snapshot()
 
+    /**
+     * The [n] highest-scored words (best first) WITHOUT copying the whole map — the suggestion
+     * pipeline used to call [snapshot] and sort up to 5000 entries on every space key.
+     */
+    fun topWords(n: Int): List<String> = State.top(n, "").map { it.first }
+
+    /**
+     * Learned words starting with [prefix] (lowercase), best [limit] first, as word -> score
+     * in [0, 1]. Replaces `snapshot().filterKeys { startsWith }`, which allocated a copy of
+     * the entire learned-word map on every keystroke while holding the memory lock.
+     */
+    fun scoresWithPrefix(prefix: String, limit: Int): Map<String, Float> =
+        State.top(limit, prefix.lowercase()).toMap(LinkedHashMap())
+
     fun clear() = State.clear(app)
 
     /** Re-reads from disk after a backup restore replaced the encrypted store. */
@@ -156,6 +170,7 @@ class UserWordMemory(context: Context) {
             val w = norm(word)
             if (w.isEmpty()) return
             synchronized(lock) {
+                residues.remove(w)
                 if (counts?.remove(w) != null) {
                     dirty = true
                     version++
@@ -193,6 +208,24 @@ class UserWordMemory(context: Context) {
             return imported to duplicates
         }
 
+        /** Top [n] positive-count words starting with [prefix], best first (single pass, O(n) space). */
+        fun top(n: Int, prefix: String): List<Pair<String, Float>> {
+            if (n <= 0) return emptyList()
+            synchronized(lock) {
+                val m = counts ?: return emptyList()
+                // Min-heap of the best n seen so far.
+                val heap = java.util.PriorityQueue<Map.Entry<String, Int>>(n + 1) { a, b -> a.value.compareTo(b.value) }
+                for (e in m.entries) {
+                    if (e.value <= 0) continue
+                    if (prefix.isNotEmpty() && !e.key.startsWith(prefix)) continue
+                    if (heap.size < n) heap.offer(e)
+                    else if (e.value > (heap.peek()?.value ?: Int.MIN_VALUE)) { heap.poll(); heap.offer(e) }
+                }
+                return heap.sortedByDescending { it.value }
+                    .map { it.key to (it.value / 25f).coerceIn(0f, 1f) }
+            }
+        }
+
         fun snapshot(): Map<String, Float> = synchronized(lock) {
             val out = HashMap<String, Float>()
             counts?.forEach { (w, v) ->
@@ -215,6 +248,7 @@ class UserWordMemory(context: Context) {
         fun clear(ctx: Context) {
             synchronized(lock) {
                 counts?.clear()
+                residues.clear()   // fractional tap credit for words that no longer exist
                 dirty = false
                 version++
                 (store ?: EncryptedMapFile(ctx, FILE, WordDictionary.USER_KEY_ALIAS)).delete()
