@@ -120,7 +120,7 @@ internal class PrefsApplier(private val svc: ShadeService) {
         if (svc.gifControllerReady()) gifController.panel.setTheme(kbTheme)
         svc.translateBar?.setTheme(kbTheme)
         root.setBackgroundColor(BackgroundMath.bgArgb(kbTheme.bg, prefs.getInt("bg_transparency", 0)))
-        toggle.setTextColor(kbTheme.hint)
+        toggle.setColorFilter(kbTheme.hint)
         for (tv in slots) tv.setTextColor(kbTheme.text)
         for (tv in slotOlds) tv.setTextColor(kbTheme.text)
         slotRow.showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE

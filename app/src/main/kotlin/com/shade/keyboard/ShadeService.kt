@@ -38,7 +38,6 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.ViewCompat
@@ -128,7 +127,7 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
         "clip" to "📋", "gif" to "GIF", "translate" to "Translate", "numpad" to "123",
         "left" to "◀", "right" to "▶", "up" to "▲", "down" to "▼",
         "selectall" to "All", "copy" to "Copy", "cut" to "Cut", "paste" to "Paste",
-        "undo" to "Undo", "incognito" to "🕶", "onehand" to "One-hand",
+        "undo" to "Undo", "onehand" to "One-hand",
         "resize" to "Resize", "voice" to "🎤", "settings" to "⚙"
     )
     internal val toolIcons = mapOf(
@@ -138,7 +137,7 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
         "selectall" to R.drawable.ic_tb_selectall,
         "copy" to R.drawable.ic_tb_copy, "cut" to R.drawable.ic_tb_cut,
         "paste" to R.drawable.ic_tb_paste, "undo" to R.drawable.ic_tb_undo,
-        "incognito" to R.drawable.ic_tb_incognito, "onehand" to R.drawable.ic_tb_onehand,
+        "onehand" to R.drawable.ic_tb_onehand,
         "resize" to R.drawable.ic_tb_resize, "voice" to R.drawable.ic_tb_mic, "settings" to R.drawable.ic_tb_settings
     )
     internal val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
@@ -167,7 +166,7 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
     internal lateinit var strip: LinearLayout
     /** Fixed-height home for the strip and every header that replaces it (emoji/GIF/translate), so panel switches never resize the window. */
     private lateinit var stripSlot: FrameLayout
-    internal lateinit var toggle: TextView
+    internal lateinit var toggle: ImageView
     // Permanent voice button on the RIGHT edge of the suggestion strip — the
     // counterpart of the left toggle. Always the mic (never swapped for other
     // tools); shown or hidden by the "strip_voice_button" setting (default on).
@@ -600,9 +599,16 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
         kb = KeyboardView(this).also { it.listener = this }
         kb.setLayerType(View.LAYER_TYPE_HARDWARE, null)
 
-        toggle = TextView(this).apply {
-            gravity = Gravity.CENTER
-            textSize = 22f
+        // The open/close arrow is an image now (the user-supplied chevron design,
+        // ic_tb_right/ic_tb_left) — the old "‹"/"›" text glyphs never matched the
+        // toolbar icon set. Tint follows the theme in PrefsApplier.
+        toggle = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(8f).toInt(), dp(8f).toInt(), dp(8f).toInt(), dp(8f).toInt())
+            setImageResource(R.drawable.ic_tb_right)
+            contentDescription = getString(R.string.toggle_toolbar)
+            isClickable = true
+            isFocusable = false
             setOnClickListener {
                 if (voiceMode) {
                     // The toggle is a back arrow during voice capture: exit.
@@ -1571,12 +1577,7 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
             "cut" -> ic?.performContextMenuAction(android.R.id.cut)
             "paste" -> { endWord(); ic?.performContextMenuAction(android.R.id.paste) }
             "undo" -> ic?.performContextMenuAction(android.R.id.undo)
-            "incognito" -> {
-                incognito = if (incognito) false else true
-                prefs.edit().putBoolean("incognito", incognito).apply()
-                toolbarC.rebuildToolbar()
-            }
-            "onehand" -> showOneHandedMenu()
+            "onehand" -> toggleOneHandedMode()
             "resize" -> setResizeMode(true)
             "settings" -> startActivity(
                 Intent(this, SettingsActivity::class.java)
@@ -2033,43 +2034,25 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
         stripVoiceBtn.visibility = if (stripVoiceVisible()) View.VISIBLE else View.GONE
     }
 
-    private fun showOneHandedMenu() {
-        val popup = PopupMenu(this, toggle)
-        val cur = prefs.getString("one_handed", "off")
-        fun mark(side: String, label: String) = (if (cur == side) "✓ " else "") + label
-        popup.menu.add(0, 1, 0, mark("left", "One-handed: Left"))
-        popup.menu.add(0, 2, 1, mark("right", "One-handed: Right"))
-        popup.menu.add(0, 3, 2, mark("off", "Full-width keyboard"))
-        popup.menu.add(0, 4, 3, "Dock keyboard (reset position)")
-        popup.menu.add(0, 5, 4, "Reset keyboard size")
-        popup.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                1, 2, 3 -> {
-                    val next = when (item.itemId) {
-                        1 -> "left"; 2 -> "right"; else -> "off"
-                    }
-                    prefs.edit().putString("one_handed", next).apply()
-                    val side = when (next) { "left" -> 1; "right" -> 2; else -> 0 }
-                    kb.setOneHandedAnimated(side)
-                    prefsApplier.applyOneHandedToStrip()
-                }
-                4 -> {
-                    // Dock: reset the floating offset to 0
-                    keyboardOffsetY = 0f
-                    PrefsMigration.writeOffsetY(prefs, 0f)
-                    prefsApplier.applyKeyboardOffset()
-                    Toast.makeText(this, R.string.keyboard_docked, Toast.LENGTH_SHORT).show()
-                }
-                5 -> {
-                    // Reset key height to default (50)
-                    prefs.edit().putInt("key_height", 50).apply()
-                    prefsApplier.applyKeyHeight()
-                    Toast.makeText(this, R.string.keyboard_size_reset, Toast.LENGTH_SHORT).show()
-                }
-            }
-            true
+    /**
+     * One-hand mode from the toolbar button — no chooser popup. Tapping starts
+     * one-hand mode on the remembered side (default right); tapping again exits.
+     * The side is remembered across exits: switching sides in one-hand mode
+     * (onOneHandedSwitchSide) stores it in "one_handed_side", so the next start
+     * reuses it. A side explicitly chosen in Settings ("one_handed") wins over
+     * the remembered one — the user's latest choice is the truth.
+     */
+    internal fun toggleOneHandedMode() {
+        if (prefs.getString("one_handed", "off") != "off") {
+            onOneHandedExit()
+            return
         }
-        popup.show()
+        val side = prefs.getString("one_handed", "off")?.takeIf { it == "left" || it == "right" }
+            ?: prefs.getString("one_handed_side", null)?.takeIf { it == "left" || it == "right" }
+            ?: "right"
+        prefs.edit().putString("one_handed", side).putString("one_handed_side", side).apply()
+        kb.setOneHandedAnimated(if (side == "left") 1 else 2)
+        prefsApplier.applyOneHandedToStrip()
     }
 
     private fun captureClip() {
@@ -2518,11 +2501,11 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
     }
 
     override fun onEnterLongPress() {
-        showOneHandedMenu()
+        toggleOneHandedMode()
     }
     override fun onOneHandedSwitchSide() {
         val next = if (prefs.getString("one_handed", "off") == "left") "right" else "left"
-        prefs.edit().putString("one_handed", next).apply()
+        prefs.edit().putString("one_handed", next).putString("one_handed_side", next).apply()
         kb.setOneHandedAnimated(if (next == "left") 1 else 2)
         prefsApplier.applyOneHandedToStrip()
     }

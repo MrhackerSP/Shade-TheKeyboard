@@ -69,6 +69,7 @@
 
     <!-- Toolbar -->
     <string name="pref_toolbar_open">Open toolbar by default</string>
+    <string name="toggle_toolbar">Toolbar</string>
 
     <!-- Feedback -->
     <string name="pref_haptic">Haptic feedback on keypress</string>

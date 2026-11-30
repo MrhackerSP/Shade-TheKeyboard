@@ -1,9 +1,11 @@
 package com.shade.keyboard
 
+import androidx.core.graphics.PaintCompat
 import androidx.core.widget.TextViewCompat
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.ColorStateList
+import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
 import android.text.Editable
 import android.text.TextWatcher
@@ -57,12 +59,14 @@ class EmojiPanel(
     // must always have exactly one more entry than there are categories.
     private val categoryNames = listOf("Recent") + categories.map { it.name }
 
+    // Only emojis the Unicode standard actually gives skin-tone variants (RGI set).
+    // The earlier list also held organs and objects (🧠 🫀 🦷 🦴 👀 🦾 …) that have no
+    // tone variants, so long-pressing them opened a meaningless popup.
     private val skinToneBases: Set<String> = setOf(
         "👋", "🤚", "✋", "🖖", "👌", "🤌", "🤏", "✌️", "🤞", "🫰", "🤟", "🤘", "🤙",
         "👈", "👉", "👆", "🖕", "👇", "☝️", "🫵", "👍", "👎", "✊", "👊", "🤛", "🤜",
         "👏", "🙌", "🫱", "🫲", "🫳", "🫴", "🫷", "🫸", "👐", "🤲", "🤝", "🙏", "✍️",
-        "💅", "🤳", "💪", "🦾", "🦵", "🦶", "👂", "🦻", "👃", "🧠", "🫀", "🫁", "🦷",
-        "🦴", "👀", "👁️", "👅", "👄", "🫦", "🫹", "🫺"
+        "💅", "🤳", "💪", "🦵", "🦶", "👂", "🦻", "👃"
     )
 
     private val skinTones = listOf("🏻", "🏼", "🏽", "🏾", "🏿")
@@ -245,11 +249,13 @@ class EmojiPanel(
                         onEmoji(item.emoji)
                     }
                     view.setOnLongClickListener {
-                        val base = skinToneBases.firstOrNull { item.emoji.startsWith(it) }
-                        if (base != null) {
-                            showSkinTonePopup(view, base)
-                            true
-                        } else false
+                        // Recents can store an already-toned emoji ("👋🏻"): strip the tone
+                        // modifier before looking up the base, then show the popup only if
+                        // the emoji font can actually render tone variants — otherwise the
+                        // popup drew unrenderable sequences as boxes (tofu).
+                        val stripped = item.emoji.dropLastWhile { it.code in 0x1F3FB..0x1F3FF }
+                        val base = skinToneBases.firstOrNull { stripped.startsWith(it) }
+                        base != null && showSkinTonePopup(view, base)
                     }
                 }
             }
@@ -653,8 +659,17 @@ class EmojiPanel(
     // ── Skin tone popup ───────────────────────────────────────────────────
 
     // Interceptor only watches for touches outside the popup to dismiss it.
+    // Returns false when the font has no renderable tone variants for [base] —
+    // the long-press then counts as unhandled (no empty/box-only popup).
+    private val toneProbe = Paint()
+
     @SuppressLint("ClickableViewAccessibility")
-    private fun showSkinTonePopup(anchor: View, base: String) {
+    private fun showSkinTonePopup(anchor: View, base: String): Boolean {
+        toneProbe.typeface = ShadeFonts.emoji(context)
+        val tones = skinTones.map { base + it }
+            .filter { PaintCompat.hasGlyph(toneProbe, it) }
+        if (tones.isEmpty()) return false
+        val variants = listOf(base) + tones
         val container = LinearLayout(context).apply {
             orientation = HORIZONTAL
             setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
@@ -663,7 +678,6 @@ class EmojiPanel(
                 setColor(theme.keyFn)
             }
         }
-        val variants = listOf(base) + skinTones.map { base + it }
         val popup = PopupWindow(container, ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT, false)
         popup.isOutsideTouchable = true
@@ -691,5 +705,6 @@ class EmojiPanel(
             container.addView(tv)
         }
         popup.showAsDropDown(anchor, 0, -anchor.height)
+        return true
     }
 }

@@ -1642,6 +1642,9 @@ class KeyboardView(context: Context) : View(context) {
                 deleteSlideWordCount = 0
                 invalidate(k)
             } else if (!cancel && !p.consumed && !p.repeated) {
+                // A quick backspace tap never reached the normal tap branch below, so it
+                // had no haptic — holding repeats vibrate, tapping stayed silent.
+                hapticTick()
                 listener?.onKey(Codes.DELETE)
             }
         } else if (altShown) {

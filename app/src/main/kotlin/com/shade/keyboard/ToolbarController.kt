@@ -14,7 +14,6 @@ import android.app.WallpaperManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.widget.ImageView
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -124,7 +123,7 @@ internal class ToolbarController(private val svc: ShadeService) {
             if (id == "gif" && !gifAvailable()) continue
             val tv = ImageView(this).apply {
                 setImageResource(toolIcons[id] ?: R.drawable.ic_tb_settings)
-                setColorFilter(if (id == "incognito" && incognito) kbTheme.accent else kbTheme.text)
+                setColorFilter(kbTheme.text)
                 scaleType = ImageView.ScaleType.CENTER_INSIDE
                 setPadding(dp(12f).toInt(), dp(14f).toInt(), dp(12f).toInt(), dp(14f).toInt())
                 contentDescription = label
@@ -153,12 +152,6 @@ internal class ToolbarController(private val svc: ShadeService) {
                 }
                 setOnClickListener { onTool(id) }
             }
-            if (id == "incognito" && incognito) {
-                tv.background = GradientDrawable().apply {
-                    cornerRadius = dp(10f)
-                    setColor(kbTheme.keyFn)
-                }
-            }
             toolRow.addView(tv, LinearLayout.LayoutParams(WRAP, MATCH))
         }
     }}
@@ -186,7 +179,7 @@ internal class ToolbarController(private val svc: ShadeService) {
             autofillScroll.visibility = View.GONE
             voiceStripLabel.setTextColor(kbTheme.text)
             voiceStripLabel.visibility = View.VISIBLE
-            toggle.text = "←"
+            toggle.setImageResource(R.drawable.ic_tb_back)
             toggle.visibility = View.VISIBLE
             strip.visibility = View.VISIBLE
             return
@@ -213,7 +206,9 @@ internal class ToolbarController(private val svc: ShadeService) {
             .setInterpolator(ShadeMotion.FAST_OUT_SLOW_IN)
             .start()
 
-        toggle.text = if (showTools) "‹" else "›"
+        // Open/close chevron (the toolbar icon set's arrow): points toward the tools
+        // when closed, back when open.
+        toggle.setImageResource(if (showTools) R.drawable.ic_tb_left else R.drawable.ic_tb_right)
         toggle.visibility = if (suggestionsActive) View.VISIBLE else View.GONE
         // Voice button follows its setting live (PrefsApplier → refreshStrip).
         refreshVoiceStripBtn()
