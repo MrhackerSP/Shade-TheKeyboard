@@ -73,12 +73,16 @@ class ConfidenceCalibratorPavaTest {
     }
 
     @Test fun heavilySampledBucketOutweighsASparseNeighbour() {
-        // bucket 0: 200 shown / 100 accepted (≈0.50, big mass); bucket 1: 1 shown / 0 accepted (≈0.29, tiny mass).
-        // The pooled value must stay close to the well-sampled bucket, not the midpoint.
-        val shown = IntArray(20).also { it[0] = 200; it[1] = 1 }
-        val accepted = IntArray(20).also { it[0] = 100 }
+        // bucket 0: 200 shown / 100 accepted (≈0.50, big mass); bucket 1: 1 shown / 0 accepted
+        // (≈0.29, tiny mass). The pool must stay close to the well-sampled bucket (≈0.488),
+        // not the unweighted midpoint (≈0.39). Buckets 2.. are well sampled at the same ≈0.50
+        // rate so the curve keeps rising — with prior-only buckets after the dip (0.33 each),
+        // isotonic regression would correctly pool the whole histogram into one block.
+        val shown = IntArray(20) { if (it == 1) 1 else 200 }
+        val accepted = IntArray(20) { if (it == 1) 0 else 100 }
         val out = ConfidenceCalibrator.pavaRates(shown, accepted)
         assertTrue("pooled=${out[0]}", out[0] > 0.45f)
         assertEquals(out[0], out[1], 1e-6f)
+        assertEquals(102f / 206f, out[2], 1e-5f)
     }
 }
