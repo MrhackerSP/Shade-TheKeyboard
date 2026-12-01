@@ -1,5 +1,7 @@
 package com.shade.keyboard
 
+import com.shade.keyboard.engine.TypoGuard
+
 import android.util.Log
 import com.shade.keyboard.slide.GlideLexicon
 import android.content.Context
@@ -50,6 +52,13 @@ class WordDictionary(private val ctx: Context) {
     private var rareWords: RareWordIndex? = null
     @Volatile
     private var bundledBigrams: BundledBigramModel? = null
+
+    // Curated common misspellings (typo -> fix), English only. Applied like the contraction map.
+    @Volatile
+    private var misspellings: Map<String, String> = emptyMap()
+
+    // Memo for [looksTypoShaped]; cleared whenever the dictionary reloads.
+    private val typoShapeCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
     private val contractions: Map<String, String> = mapOf(
         "dont" to "don't", "cant" to "can't", "wont" to "won't",
@@ -104,8 +113,30 @@ class WordDictionary(private val ctx: Context) {
 
             // Feature 4: Load rare word forms (if available)
             rareWords = loadRareWords(localeId, loaded.size)
+            misspellings = loadMisspellings(localeId)
+            typoShapeCache.clear()
             bundledBigrams = loadBundledBigrams(localeId)
         }
+    }
+
+    /** `dicts/misspellings_<id>.txt`: one `typo<TAB>fix` per line, `#` comments. Missing file = none. */
+    private fun loadMisspellings(localeId: String): Map<String, String> {
+        val id = localeId.split(',').firstOrNull()?.trim().orEmpty()
+        if (id.isEmpty()) return emptyMap()
+        return runCatching {
+            ctx.assets.open("dicts/misspellings_$id.txt").bufferedReader().use { r ->
+                val m = HashMap<String, String>()
+                for (line in r.lineSequence()) {
+                    val t = line.trim()
+                    if (t.isEmpty() || t.startsWith("#")) continue
+                    val p = t.split('\t')
+                    if (p.size >= 2 && p[0].isNotBlank() && p[1].isNotBlank()) {
+                        m[p[0].trim().lowercase()] = p[1].trim().lowercase()
+                    }
+                }
+                m
+            }
+        }.getOrDefault(emptyMap())
     }
 
     // Feature 4: Load rare word forms from assets or filesDir
@@ -335,12 +366,63 @@ class WordDictionary(private val ctx: Context) {
         Thread { try { bm.save() } catch (e: Exception) { Log.w("WordDictionary", "Failed to save bigram model on shutdown", e) } }.apply { isDaemon = true; start() }
     }
 
+    /**
+     * A word the user can really mean: [contains] says so AND it is not a recognised misspelling.
+     * The bundled word lists hold many common typos ("teh", "recieve", "definately"); [contains]
+     * keeps answering true for them (learning and ranking rely on that) but autocorrect and the
+     * bar's spelling rescue must not treat them as real. Words the user added to their personal
+     * dictionary always count as real.
+     */
+    fun isRealWord(word: String): Boolean {
+        val w = word.lowercase()
+        if (!contains(w)) return false
+        if (personalWords.contains(w)) return true
+        if (misspellings.containsKey(w)) return false
+        if (words.containsKey(w)) return true
+        // Not in the main list: only the rare list (or a learned word) vouches for it.
+        if (rareWords?.contains(w) == true && user[w] == null &&
+            !(word.firstOrNull()?.isUpperCase() ?: false) && isRareTranspositionTypo(w)
+        ) return false
+        return true
+    }
+
+    /** Rare-list-only word that is a single adjacent swap of a frequent word ("recieve"). */
+    private fun isRareTranspositionTypo(w: String): Boolean {
+        val ss = symSpell ?: return false
+        if (w.length < 3 || w.length > 20) return false
+        for (idx in ss.similar(w)) {
+            val cand = ss.wordAt(idx)
+            if (TypoGuard.rareRewriteAllowed(w, cand, ss.rankOf(idx)) && words.containsKey(cand)) return true
+        }
+        return false
+    }
+
+    /** Would one cheap edit turn [w] into a much more common word? (memoised) */
+    private fun looksTypoShaped(w: String): Boolean =
+        typoShapeCache.getOrPut(w) {
+            val ss = symSpell
+            if (ss == null || w.length < 3 || w.length > 20) false else {
+                val dp = Array(24) { FloatArray(24) }
+                var found = false
+                for (idx in ss.similarNear(w)) {
+                    val cand = ss.wordAt(idx)
+                    if (cand == w || kotlin.math.abs(cand.length - w.length) > 1) continue
+                    if (TypoGuard.typoShaped(w, cand, ss.rankOf(idx), editCost(w, cand, dp))) { found = true; break }
+                }
+                found
+            }
+        }
+
     @Synchronized
     fun contains(word: String): Boolean {
         val w = word.lowercase()
         // A learned word only counts once it has been typed more than once
         // (see LearnedWordPolicy): one stray typo must not become "known".
-        if (LearnedWordPolicy.isKnown(user[w]) || words.containsKey(w)) return true
+        if (words.containsKey(w)) return true
+        val learned = user[w]
+        if (learned != null && LearnedWordPolicy.isKnown(learned) &&
+            (learned >= LearnedWordPolicy.KNOWN_MIN_TYPO_SHAPED || !looksTypoShaped(w))
+        ) return true
         // Feature 4: check rare word forms (stops "happier" → "happen" correction)
         if (rareWords?.contains(w) == true) return true
         // Personal Dictionary: check Android's built-in user dictionary
@@ -638,7 +720,35 @@ class WordDictionary(private val ctx: Context) {
 
         if (w.length < 3 || !w.all { isWordChar(it) }) return null
         if (w.any { it.code > 0x24F }) return null
-        if (contains(w)) return null  // also checks rare words now
+
+        // Curated common misspellings ("definately" -> "definitely"): deterministic, like the
+        // contraction map. Checked before the word lists because they contain many of these typos.
+        // A word in the user's personal dictionary is never rewritten.
+        if (isEnglishLocale && !personalWords.contains(w)) {
+            misspellings[w]?.let { fix ->
+                return CorrectionResult(
+                    word = match(word, fix, isEnglishLocale),
+                    editCost = 1.0f,
+                    margin = UNCONTESTED_MARGIN,
+                    rank = maxOf(rankOf(fix), 0),
+                    touchAvg = 0f,
+                    touchDiff = 0,
+                    alwaysAllowed = true
+                )
+            }
+        }
+
+        // A listed word is normally real and never rewritten. The one exception: a rare-list-only
+        // word (not in the main list, not learned, not capitalised, not personal) may be rewritten
+        // when it is a single adjacent swap of a frequent word ("recieve", "teh").
+        var rareTypoOnly = false
+        if (contains(w)) {
+            val rareOnly = isEnglishLocale && !words.containsKey(w) && user[w] == null &&
+                !personalWords.contains(w) && rareWords?.contains(w) == true &&
+                !(word.firstOrNull()?.isUpperCase() ?: false)
+            if (!rareOnly) return null
+            rareTypoOnly = true
+        }
 
         if (w.length > 20) return null
 
@@ -648,6 +758,19 @@ class WordDictionary(private val ctx: Context) {
         if (ss != null) {
             val candidates = ss.similar(w)
             if (candidates.isNotEmpty()) {
+                // Edit-tier preference: a candidate costing clearly more edits than the cheapest one
+                // must not win on frequency alone ("buget" -> "but" over "budget").
+                var minEdit = Float.MAX_VALUE
+                val tierDp = Array(24) { FloatArray(24) }
+                for (idx in candidates) {
+                    val cand = ss.wordAt(idx)
+                    if (cand == w || cand.length !in (w.length - 2)..(w.length + 2)) continue
+                    if (words[cand] == null) continue
+                    if (rareTypoOnly && !TypoGuard.rareRewriteAllowed(w, cand, ss.rankOf(idx))) continue
+                    val c = editCost(w, cand, tierDp)
+                    if (c < minEdit) minEdit = c
+                }
+                if (minEdit == Float.MAX_VALUE) return null
                 // Build key positions map for touch geometry (if touches available)
                 val keyPositions = if (touches.isNotEmpty()) buildKeyPositions() else null
                 var best: String? = null
@@ -663,7 +786,9 @@ class WordDictionary(private val ctx: Context) {
                     if (cand == w) continue
                     if (cand.length !in (w.length - 2)..(w.length + 2)) continue
                     val freq = words[cand] ?: continue
+                    if (rareTypoOnly && !TypoGuard.rareRewriteAllowed(w, cand, ss.rankOf(idx))) continue
                     val editCost = editCost(w, cand, dp)
+                    if (!TypoGuard.withinEditTier(editCost, minEdit)) continue
                     var score = kotlin.math.ln(freq.toDouble()).toFloat() - 3f * editCost
 
                     // Touch geometry bonus: if we know where the finger was,
@@ -705,6 +830,8 @@ class WordDictionary(private val ctx: Context) {
                 return CorrectionResult(fixed, bestEdit, margin, bestRank, touchAvg, bestTouchDiff)
             }
         }
+
+        if (rareTypoOnly) return null  // the QWERTY fallback never rewrites a listed word
 
         // Fallback: A1 QWERTY neighbor scan (used if SymSpell is not built yet)
         val firstChar = w.substring(0, 1)

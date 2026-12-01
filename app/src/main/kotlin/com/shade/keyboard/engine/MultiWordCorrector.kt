@@ -25,6 +25,7 @@ object MultiWordCorrector {
 
     private val table: Map<String, String> = mapOf(
         "alot" to "a lot",
+        "thankyou" to "thank you",
         "aswell" to "as well",
         "inspite" to "in spite",
         "incase" to "in case",

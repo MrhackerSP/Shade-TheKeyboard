@@ -281,7 +281,8 @@ internal class SuggestionPipeline(private val svc: ShadeService) {
                     withContext(Dispatchers.Main.immediate) { setCandidates(cached) }
                     return@launch
                 }
-                val known = dict.contains(prefix)
+                // isRealWord: a listed misspelling ("teh", "definately") still gets spelling rescue.
+                val known = dict.isRealWord(prefix)
                 val stage1 = LinkedHashSet<String>()
                 val effectivePrefix = prefix
                 val rawPredictions = withContext(Dispatchers.Default) {

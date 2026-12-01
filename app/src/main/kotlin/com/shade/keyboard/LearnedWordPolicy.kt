@@ -17,5 +17,15 @@ package com.shade.keyboard
 object LearnedWordPolicy {
     const val KNOWN_MIN = 1.5f
 
+    /**
+     * A word that looks like a typo of a far more common word ("teh", "recieve") needs a third
+     * sighting: [WordDictionary.learn] scores three sightings 2.97, two sightings 1.99.
+     */
+    const val KNOWN_MIN_TYPO_SHAPED = 2.5f
+
     fun isKnown(score: Float?): Boolean = score != null && score >= KNOWN_MIN
+
+    /** [isKnown] with the stricter bar for typo-shaped words. */
+    fun isKnown(score: Float?, typoShaped: Boolean): Boolean =
+        score != null && score >= (if (typoShaped) KNOWN_MIN_TYPO_SHAPED else KNOWN_MIN)
 }

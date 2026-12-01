@@ -3100,13 +3100,13 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
 
             // 4f — Abbreviation expansion (btw → by the way).
             // Only expand tokens that aren't real words ("bro", "babe" are words; "btw", "idk" are not).
-            val abbrevExpansion = if (effectiveShouldCorrect && !dict.contains(w)) {
+            val abbrevExpansion = if (effectiveShouldCorrect && !dict.isRealWord(w)) {
                 com.shade.keyboard.engine.AbbreviationExpander.expand(w)
             } else null
 
             // 4f — Multi-word correction (alot → a lot, aswell → as well, ...).
             val multiWordCorrection = if (effectiveShouldCorrect && abbrevExpansion == null) {
-                com.shade.keyboard.engine.MultiWordCorrector.correct(w, isDictionaryWord = dict.contains(w))
+                com.shade.keyboard.engine.MultiWordCorrector.correct(w, isDictionaryWord = dict.isRealWord(w))
             } else null
 
             val corrected = when {
@@ -3343,7 +3343,8 @@ class ShadeService : InputMethodService(), KeyboardView.Listener, SharedPreferen
         // there are; the confidence machinery below still gates the fix quality.
         if (prefix.length < 2 || prefix.length > 24) return null
         if (!prefix.all { it.isLetter() || it == '\'' || it == '-' }) return null
-        if (dict.contains(prefix)) return null
+        // A listed misspelling ("teh", "recieve") is not a real word: it may still get a bar fix.
+        if (dict.isRealWord(prefix)) return null
         val rawTouches = currentTouchOffsets
         val touches = if (learningTouchOn && personalLearningAllowed()) {
             touchBiasModel.remapAll(prefix, rawTouches)
