@@ -119,12 +119,13 @@ class WordDictionary(private val ctx: Context) {
         }
     }
 
-    /** `dicts/misspellings_<id>.txt`: one `typo<TAB>fix` per line, `#` comments. Missing file = none. */
+    /** `dicts/misspellings_<id>.tsv`: one `typo<TAB>fix` per line, `#` comments. Missing file = none. */
     private fun loadMisspellings(localeId: String): Map<String, String> {
         val id = localeId.split(',').firstOrNull()?.trim().orEmpty()
         if (id.isEmpty()) return emptyMap()
-        return runCatching {
-            ctx.assets.open("dicts/misspellings_$id.txt").bufferedReader().use { r ->
+        val path = "dicts/misspellings_$id.tsv"
+        return try {
+            ctx.assets.open(path).bufferedReader().use { r ->
                 val m = HashMap<String, String>()
                 for (line in r.lineSequence()) {
                     val t = line.trim()
@@ -136,7 +137,16 @@ class WordDictionary(private val ctx: Context) {
                 }
                 m
             }
-        }.getOrDefault(emptyMap())
+        } catch (e: java.io.FileNotFoundException) {
+            // Normal for locales without a curated list. English ships one, so for "en" a missing
+            // file is a packaging bug: the map once loaded EMPTY for months because the loader
+            // asked for .txt while the asset was .tsv, and getOrDefault(emptyMap()) hid it.
+            if (id == "en") ShadeLog.w("WordDictionary", "$path missing: curated misspelling map disabled", e, once = true)
+            emptyMap()
+        } catch (e: Exception) {
+            ShadeLog.w("WordDictionary", "Failed to read $path", e, once = true)
+            emptyMap()
+        }
     }
 
     // Feature 4: Load rare word forms from assets or filesDir
@@ -380,7 +390,7 @@ class WordDictionary(private val ctx: Context) {
         if (misspellings.containsKey(w)) return false
         if (words.containsKey(w)) return true
         // Not in the main list: only the rare list (or a learned word) vouches for it.
-        if (rareWords?.contains(w) == true && user[w] == null &&
+        if (rareWords?.contains(w) == true && !isLearnedKnown(w) &&
             !(word.firstOrNull()?.isUpperCase() ?: false) && isRareTranspositionTypo(w)
         ) return false
         return true
@@ -412,6 +422,18 @@ class WordDictionary(private val ctx: Context) {
                 found
             }
         }
+
+    /**
+     * Has the user typed [w] often enough for it to count as vocabulary? The same bar [contains]
+     * applies (2 sightings, 3 for a typo-shaped word). The rare-list rescue guards used
+     * `user[w] == null`, which is false after the FIRST sighting, so one uncorrected "wtih" or
+     * "oyu" switched its autocorrect off for good although the policy says one slip must not count.
+     */
+    private fun isLearnedKnown(w: String): Boolean {
+        val learned = user[w] ?: return false
+        return LearnedWordPolicy.isKnown(learned) &&
+            (learned >= LearnedWordPolicy.KNOWN_MIN_TYPO_SHAPED || !looksTypoShaped(w))
+    }
 
     @Synchronized
     fun contains(word: String): Boolean {
@@ -743,7 +765,7 @@ class WordDictionary(private val ctx: Context) {
         // when it is a single adjacent swap of a frequent word ("recieve", "teh").
         var rareTypoOnly = false
         if (contains(w)) {
-            val rareOnly = isEnglishLocale && !words.containsKey(w) && user[w] == null &&
+            val rareOnly = isEnglishLocale && !words.containsKey(w) && !isLearnedKnown(w) &&
                 !personalWords.contains(w) && rareWords?.contains(w) == true &&
                 !(word.firstOrNull()?.isUpperCase() ?: false)
             if (!rareOnly) return null
