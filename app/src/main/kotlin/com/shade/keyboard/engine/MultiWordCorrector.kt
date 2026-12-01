@@ -23,6 +23,15 @@ object MultiWordCorrector {
         "thats", "whats", "heres", "theres", "wheres", "hes", "shes"
     )
 
+    /**
+     * Multi-word expansions that stay safe even when the typed string is itself a listed
+     * word. Deliberately tiny: only fused spellings with no other plausible meaning.
+     * ("thankyou" sits in the rare word list, but it always means "thank you".)
+     */
+    val SAFE_MULTIWORD: Set<String> = setOf(
+        "thankyou"
+    )
+
     private val table: Map<String, String> = mapOf(
         "alot" to "a lot",
         "thankyou" to "thank you",
@@ -119,7 +128,7 @@ object MultiWordCorrector {
         // Don't suggest a fix for words the dictionary already knows about
         // unless they look like a contraction ("dont" -> "don't"). Those
         // apostrophe-style contractions are always worth suggesting.
-        if (isDictionaryWord && lower !in SAFE_CONTRACTIONS) return null
+        if (isDictionaryWord && lower !in SAFE_CONTRACTIONS && lower !in SAFE_MULTIWORD) return null
         // Preserve capitalization.
         return when {
             typed.length > 1 && typed.all { it.isUpperCase() } -> fix.uppercase()

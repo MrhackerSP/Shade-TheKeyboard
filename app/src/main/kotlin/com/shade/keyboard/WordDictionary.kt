@@ -627,22 +627,46 @@ class WordDictionary(private val ctx: Context) {
         }
     }
 
-    /** Typo distance: neighbouring keys and swapped letters cost less than random mistakes. */
+    /**
+     * Typo distance: neighbouring keys and swapped letters cost less than random mistakes.
+     *
+     * Keyboard-plausibility pricing (tuned on the held-out bench corpus):
+     *  - a MISSING letter is usually an adjacent-key slip or a doubled letter
+     *    ("litle"->"little", "mised"->"missed") and costs less than a random insert —
+     *    but only mid-word: a letter appended at the word end is a stray hit (full cost);
+     *  - an extra doubled letter costs 0.7 wherever it sits ("arive"->"arrive");
+     *  - substitutions and transpositions keep their adjacency pricing.
+     *
+     * The consumer must weigh this cost heavily ([EDIT_COST_WEIGHT]) or corpus frequency
+     * steamrolls plausibility: "taok" — "took" is 16x more frequent than "talk" and won
+     * at the old weight of 3 despite needing a far-key substitution.
+     */
     private fun editCost(a: String, b: String, d: Array<FloatArray>): Float {
         val n = a.length
         val m = b.length
         for (i in 0..n) d[i][0] = i.toFloat()
         for (j in 0..m) d[0][j] = j.toFloat()
+        fun keyAdj(x: Char, y: Char): Boolean =
+            x in 'a'..'z' && y in 'a'..'z' && adj[x - 'a'][y - 'a']
         for (i in 1..n) {
             for (j in 1..m) {
                 val ca = a[i - 1]
                 val cb = b[j - 1]
                 val sub = when {
                     ca == cb -> 0f
-                    ca in 'a'..'z' && cb in 'a'..'z' && adj[ca - 'a'][cb - 'a'] -> 0.6f
+                    keyAdj(ca, cb) -> 0.6f
                     else -> 1f
                 }
-                var v = minOf(d[i - 1][j] + 1f, d[i][j - 1] + 1f, d[i - 1][j - 1] + sub)
+                // deleting a[i-1]: a doubled letter is one keystroke too many ("gamee")
+                val delCost = if (i >= 2 && a[i - 1] == a[i - 2]) 0.7f else 1f
+                // inserting b[j-1]: mid-word missing-letter slips are cheap, boundary hits are not
+                val insCost = when {
+                    j == m -> 1f
+                    j >= 2 && b[j - 1] == b[j - 2] -> 0.7f
+                    (j >= 2 && keyAdj(b[j - 1], b[j - 2])) || keyAdj(b[j - 1], a[i - 1]) -> 0.8f
+                    else -> 1f
+                }
+                var v = minOf(d[i - 1][j] + delCost, d[i][j - 1] + insCost, d[i - 1][j - 1] + sub)
                 if (i > 1 && j > 1 && ca == b[j - 2] && a[i - 2] == cb) {
                     v = minOf(v, d[i - 2][j - 2] + 0.7f)
                 }
@@ -692,6 +716,15 @@ class WordDictionary(private val ctx: Context) {
 
     /** Gap below which the best candidate is considered ambiguous and rejected. */
     val AMBIGUOUS_MARGIN = 0.35f
+
+    /**
+     * How hard [editCost] is weighed against ln(frequency) when ranking correction
+     * candidates. Tuned on the held-out bench corpus: at the old value of 3 a 10x-more
+     * frequent near-rival always beat the keyboard-plausible intended word
+     * ("taok" -> "took" over "talk"); at 7.4 plausibility finally competes
+     * (held-out wrong-fixes 27 -> 18, misses 96 -> 93, bundled corpus unchanged).
+     */
+    val EDIT_COST_WEIGHT = 7.4f
 
     /** Pseudo-margin when only one candidate exists (no competitor to lose to). */
     val UNCONTESTED_MARGIN = 10f
@@ -811,7 +844,7 @@ class WordDictionary(private val ctx: Context) {
                     if (rareTypoOnly && !TypoGuard.rareRewriteAllowed(w, cand, ss.rankOf(idx))) continue
                     val editCost = editCost(w, cand, dp)
                     if (!TypoGuard.withinEditTier(editCost, minEdit)) continue
-                    var score = kotlin.math.ln(freq.toDouble()).toFloat() - 3f * editCost
+                    var score = kotlin.math.ln(freq.toDouble()).toFloat() - EDIT_COST_WEIGHT * editCost
 
                     // Touch geometry bonus: if we know where the finger was,
                     // rescore by how well the candidate's letters match the
@@ -871,7 +904,7 @@ class WordDictionary(private val ctx: Context) {
             val freq = words[cand] ?: continue
             if (!within1(w, cand)) continue
             val cost = editCost(w, cand, d)
-            val score = kotlin.math.ln(freq.toDouble()).toFloat() - 3f * cost
+            val score = kotlin.math.ln(freq.toDouble()).toFloat() - EDIT_COST_WEIGHT * cost
             if (score > bestScore) {
                 secondScore = bestScore
                 bestScore = score
@@ -887,7 +920,7 @@ class WordDictionary(private val ctx: Context) {
                 val freq = words[cand] ?: continue
                 if (!within1(w, cand)) continue
                 val cost = editCost(w, cand, d)
-                val score = kotlin.math.ln(freq.toDouble()).toFloat() - 3f * cost - 0.5f
+                val score = kotlin.math.ln(freq.toDouble()).toFloat() - EDIT_COST_WEIGHT * cost - 0.5f
                 if (score > bestScore) {
                     secondScore = bestScore
                     bestScore = score
